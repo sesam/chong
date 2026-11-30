@@ -59,7 +59,11 @@ export type CommitInput = {
   remove?: string[];
   /** A unified-diff file applied with `git apply --cached` for hunk-level commits. */
   patchFile?: string;
+  /** Allow committing directly on promotion branches (`stage` / `prod`). Default: false. */
+  allowBranch?: boolean;
 };
+
+const PROTECTED_PROMOTION_REFS = new Set(["refs/heads/stage", "refs/heads/prod"]);
 
 export type CommitResult = { sha: string | null; error: string | null };
 
@@ -539,6 +543,13 @@ export const repo = {
     // The ref HEAD points at (a branch), or "HEAD" itself when detached.
     const sym = await git(["symbolic-ref", "--quiet", "HEAD"], cwd);
     const ref = sym.ok && sym.out ? sym.out : "HEAD";
+    if (!input.allowBranch && PROTECTED_PROMOTION_REFS.has(ref)) {
+      const branch = ref.replace(/^refs\/heads\//, "");
+      return {
+        sha: null,
+        error: `refusing direct commit on promotion branch "${branch}" — commit on trunk (main) and promote instead (or pass --allow-branch)`,
+      };
+    }
 
     for (let attempt = 0; attempt < 5; attempt++) {
       const head = await git(["rev-parse", "HEAD"], cwd);
