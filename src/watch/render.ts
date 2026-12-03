@@ -1,4 +1,5 @@
 import { c } from "../util";
+import { builtLabel } from "../version";
 import { gapHotkeys } from "./model";
 import { formatDeployStepSuffix } from "./stage-deploy";
 import type { CIState, Gap, Lane, Pipeline } from "./types";
@@ -242,7 +243,9 @@ function renderMaintenance(m: NonNullable<UIState["maintenance"]>, W: number): s
       ? c.dim(`── ${label} ${"─".repeat(Math.max(0, W - label.length - 5))}`)
       : c.dim("─".repeat(W));
 
-  out.push(`${c.bold(mag("chong watch"))} ${c.dim("·")} ${c.bold("MAINTENANCE")}   (main-shadow)`);
+  out.push(
+    `${c.bold(mag("chong watch"))} ${c.dim(builtLabel())} ${c.dim("·")} ${c.bold("MAINTENANCE")}   (main-shadow)`,
+  );
   out.push("");
   out.push(rule("STEPS"));
   for (const s of m.steps) {
@@ -278,7 +281,9 @@ export function render(p: Pipeline, ui: UIState): string {
   const title = p.ghRepo ?? p.repoPath;
   const fetched = `↻ ${ago(p.fetchedAt)} ago`;
   const status = ui.busy ? c.yellow("working…") : c.dim(fetched);
-  out.push(`${c.bold(mag("chong watch"))} ${c.dim("·")} ${c.bold(title)}   ${status}`);
+  out.push(
+    `${c.bold(mag("chong watch"))} ${c.dim(builtLabel())} ${c.dim("·")} ${c.bold(title)}   ${status}`,
+  );
   out.push("");
 
   // ── incoming (local branch + remote head lane, merged by time)
