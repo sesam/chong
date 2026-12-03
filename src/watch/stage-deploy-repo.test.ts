@@ -5,6 +5,7 @@ import path from "node:path";
 import type { DeployClaim } from "./deploy-claim";
 import {
   defaultProdDeployCmd,
+  deployPhasesAt,
   defaultStageDeployCmd,
   ensureChongIgnored,
   formatDeployStepSuffix,
@@ -562,11 +563,43 @@ describe("shortDeployStep / formatDeployStepSuffix", () => {
 
   test("suffix includes spinner, step counter when known, and elapsed seconds", () => {
     const started = 1_000_000;
-    expect(formatDeployStepSuffix("lint", started, started + 12_500)).toBe(" [⠹ 4/6 lint, 12s]");
+    expect(formatDeployStepSuffix("lint", started, started + 12_500)).toBe(" [⠹ 3/7 lint, 12s]");
     expect(formatDeployStepSuffix("build+upload", started, started)).toBe(
-      " [⠋ 6/6 build+upload, 0s]",
+      " [⠋ 7/7 build+upload, 0s]",
     );
     // Unknown label: no n/total, still shows spinner + seconds.
     expect(formatDeployStepSuffix("aborting", started, started + 3_000)).toBe(" [⠸ aborting, 3s]");
+  });
+});
+
+describe("deployPhasesAt — build before the claim only where the script can split", () => {
+  const sh = (cwd: string, ...args: string[]) => {
+    const r = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+    if (r.exitCode !== 0) throw new Error(r.stderr.toString());
+    return r.stdout.toString().trim();
+  };
+  const commitScript = (dir: string, body: string): string => {
+    mkdirSync(path.join(dir, "scripts"), { recursive: true });
+    writeFileSync(path.join(dir, "scripts", "deploy-frontend.sh"), body);
+    sh(dir, "add", "scripts/deploy-frontend.sh");
+    sh(dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "s");
+    return sh(dir, "rev-parse", "HEAD");
+  };
+  const cmd = "CI=true FORCE=1 DEPLOY_SKIP_INSTALL=1 ./scripts/deploy-frontend.sh ci";
+
+  test("reads the script at the deployed commit, not the working tree", async () => {
+    const dir = repo();
+    sh(dir, "init", "-q");
+    const old = commitScript(dir, "#!/bin/sh\nvite build\n");
+    const phased = commitScript(dir, '#!/bin/sh\nDEPLOY_PHASE="${DEPLOY_PHASE:-all}"\n');
+    expect(await deployPhasesAt(dir, old, cmd)).toBe(false);
+    expect(await deployPhasesAt(dir, phased, cmd)).toBe(true);
+  });
+
+  test("never splits a deploy command that is not deploy-frontend.sh", async () => {
+    const dir = repo();
+    sh(dir, "init", "-q");
+    const sha = commitScript(dir, "#!/bin/sh\nDEPLOY_PHASE=build\n");
+    expect(await deployPhasesAt(dir, sha, "npm run deploy:stage")).toBe(false);
   });
 });

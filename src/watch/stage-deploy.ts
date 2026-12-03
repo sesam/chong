@@ -79,12 +79,13 @@ const DEPLOY_SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
  * Claim force / aborting / etc. are omitted — they still show as a label, just without a counter.
  */
 const STAGE_DEPLOY_STEPS = [
+  "reset shadow",
+  "import scan",
+  "lint",
+  "build",
   "claiming",
   "claim wait",
-  "reset shadow",
-  "lint",
-  "import scan",
-  "build+upload",
+  "upload",
 ] as const;
 
 /**
@@ -110,6 +111,8 @@ export function shortDeployStep(msg: string): string | null {
   if (/resetting shadow/i.test(m)) return "reset shadow";
   if (/lint gate/i.test(m)) return "lint";
   if (/unresolved-import/i.test(m)) return "import scan";
+  if (/\bbuilding\b/i.test(m)) return "build";
+  if (/\buploading\b/i.test(m)) return "upload";
   if (/\brunning\b/i.test(m)) return "build+upload";
   if (/lost soft claim/i.test(m)) return "aborting";
 
@@ -135,7 +138,12 @@ export function formatDeployStepSuffix(
   if (!detail && stepStartedAt == null) return "";
   const secs = stepStartedAt != null ? Math.max(0, Math.floor((now - stepStartedAt) / 1000)) : 0;
   const spin = DEPLOY_SPINNER[secs % DEPLOY_SPINNER.length] ?? "⠋";
-  const stepIdx = detail ? (STAGE_DEPLOY_STEPS as readonly string[]).indexOf(detail) : -1;
+  // A deploy command that cannot split (no DEPLOY_PHASE) builds and uploads as the last step.
+  const stepIdx = !detail
+    ? -1
+    : detail === "build+upload"
+      ? STAGE_DEPLOY_STEPS.length - 1
+      : (STAGE_DEPLOY_STEPS as readonly string[]).indexOf(detail);
   const counter = stepIdx >= 0 ? `${stepIdx + 1}/${STAGE_DEPLOY_STEPS.length} ` : "";
   if (detail) return ` [${spin} ${counter}${detail}, ${secs}s]`;
   return ` [${spin} ${secs}s]`;
@@ -1075,6 +1083,8 @@ export async function runDeployCommand(
     timeoutMs?: number;
     /** Label + sha for saving full output on failure under ~/.chong/logs/. */
     logMeta?: { target: string; sha: string };
+    /** Extra environment for the command (e.g. `DEPLOY_PHASE`). */
+    env?: Record<string, string>;
   } = {},
 ): Promise<{ ok: boolean; output: string; aborted?: boolean; logPath?: string | null }> {
   const maxMs = deployTimeoutMs(opts.timeoutMs);
@@ -1094,6 +1104,7 @@ export async function runDeployCommand(
       // The deploy script logs one row per deploy. cwd is a throwaway shadow worktree,
       // so without this the row is written there and discarded with it.
       ...(historyFile ? { DEPLOY_HISTORY_FILE: historyFile } : {}),
+      ...opts.env,
     }),
   });
   const unregisterGroup = registerActiveProcessGroup(proc.pid);
@@ -1303,8 +1314,54 @@ export function startClaimHeartbeat(
 }
 
 /**
+ * Whether the deploy of `sha` can run as a build (before the deploy claim) and an upload
+ * (under it). Only `scripts/deploy-frontend.sh` understands `DEPLOY_PHASE`, and only from
+ * the commit that taught it, so this reads the script *at `sha`*, not the working tree: an
+ * older tip still deploys in one step.
+ */
+export async function deployPhasesAt(
+  repoPath: string,
+  sha: string,
+  deployCmd: string,
+): Promise<boolean> {
+  if (!/\bdeploy-frontend\.sh\b/.test(deployCmd)) return false;
+  const res = await git(["show", `${sha}:scripts/deploy-frontend.sh`], repoPath);
+  return res.ok && res.out.includes("DEPLOY_PHASE");
+}
+
+/**
+ * `DEPLOY_PHASE=build` in the deploy shadow. Runs before the deploy claim, so a tree that
+ * does not build never takes the claim (and never holds up another watch while it fails).
+ * The script records what it built; the upload phase refuses a dist/ for any other tree.
+ */
+async function runBuildPhase(
+  shadowPath: string,
+  deployCmd: string,
+  target: "stage" | "prod",
+  sha: string,
+  note: (msg: string) => void,
+): Promise<StageDeployResult | null> {
+  note(`deploy ${target}: building ${sha.slice(0, 7)} (before taking the deploy claim)…`);
+  const run = await runDeployCommand(shadowPath, deployCmd, undefined, {
+    env: { DEPLOY_PHASE: "build" },
+    logMeta: { target: `${target}-build`, sha },
+  });
+  if (run.ok) return null;
+  const where = run.logPath ? ` (full log: ${run.logPath})` : "";
+  const tail = run.output.slice(-1500).split("\n").slice(-3).join(" | ");
+  return {
+    action: "error",
+    message: `${target} build failed, deploy claim not taken${where}: ${tail || "non-zero exit"}`,
+    sha,
+  };
+}
+
+/**
  * Lint the files changed between `baseSha` and HEAD in the shadow worktree.
  * When baseSha is null, skip the gate (first deploy).
+ *
+ * `onTreeTouched` fires when the gate goes past its first lint run into the fix path,
+ * which may rewrite files in the shadow: a build that ran alongside it is then rebuilt.
  */
 async function lintGate(
   repoPath: string,
@@ -1315,6 +1372,7 @@ async function lintGate(
   baseSha: string | null,
   tip: string,
   agent: boolean,
+  onTreeTouched?: () => void,
 ): Promise<StageDeployResult | null> {
   if (!baseSha) return null;
 
@@ -1323,6 +1381,7 @@ async function lintGate(
 
   let run = await runLint(shadowPath, files);
   if (run.ok) return null;
+  onTreeTouched?.();
 
   // Try --fix via the existing stage-diff helpers (uses origin/stage as base when present).
   const stageTip = await repo.tip(repoPath, remote, stageBranch);
@@ -1558,11 +1617,57 @@ export async function runLocalProdDeploy(
   }
 
   const markerBucket = prodDeployedShaBucket(repoPath);
-  const gate = await claimOrDefer(markerBucket, sha, opts.processId, "prod", {
-    force,
-    onProgress: note,
-  });
-  if (!gate.proceed) return gate.result;
+  const phased = await deployPhasesAt(repoPath, sha, deployCmd);
+
+  // Phased: reset the shadow and build before claiming, so the claim covers only the
+  // upload and a commit that does not build never takes it. The shadow is held under the
+  // worktree claim, released below (or by the shutdown hook) like the one-step path.
+  let deployShadowPath: string | null = null;
+  let stopWorktreeTouch: (() => void) | null = null;
+  let prebuiltShadowPath: string | null = null;
+  if (phased) {
+    const unregisterPrebuild = registerShutdownHook({
+      sync: () => {
+        if (deployShadowPath) releaseWorktreeClaim(deployShadowPath, opts.processId);
+      },
+    });
+    try {
+      const shadow = await prepareShadow(repoPath, sha, opts.processId, "prod-deploy", note);
+      if (shadow.claimed && shadow.shadowPath) deployShadowPath = shadow.shadowPath;
+      if (shadow.error || !shadow.shadowPath) {
+        return { action: "blocked", message: `shadow: ${shadow.error}`, sha };
+      }
+      stopWorktreeTouch = startDeployWorktreeTouch(shadow.shadowPath, opts.processId);
+      const built = await runBuildPhase(shadow.shadowPath, deployCmd, "prod", sha, note);
+      if (built) return built;
+      prebuiltShadowPath = shadow.shadowPath;
+    } finally {
+      unregisterPrebuild();
+      if (!prebuiltShadowPath) {
+        stopWorktreeTouch?.();
+        if (deployShadowPath) releaseWorktreeClaim(deployShadowPath, opts.processId);
+      }
+    }
+  }
+
+  const dropPrebuiltShadow = () => {
+    stopWorktreeTouch?.();
+    if (deployShadowPath) releaseWorktreeClaim(deployShadowPath, opts.processId);
+  };
+  let gate: Awaited<ReturnType<typeof claimOrDefer>>;
+  try {
+    gate = await claimOrDefer(markerBucket, sha, opts.processId, "prod", {
+      force,
+      onProgress: note,
+    });
+  } catch (err) {
+    dropPrebuiltShadow();
+    throw err;
+  }
+  if (!gate.proceed) {
+    dropPrebuiltShadow();
+    return gate.result;
+  }
   const heldClaim = gate.claim;
 
   let claimLost = false;
@@ -1583,8 +1688,6 @@ export async function runLocalProdDeploy(
     { onProgress: note },
   );
 
-  let deployShadowPath: string | null = null;
-  let stopWorktreeTouch: (() => void) | null = null;
   const unregisterShutdown = registerShutdownHook({
     sync: () => {
       if (deployShadowPath) releaseWorktreeClaim(deployShadowPath, opts.processId);
@@ -1598,12 +1701,18 @@ export async function runLocalProdDeploy(
     const lost = await confirmClaimBeforeUpload(markerBucket, heldClaim, sha, "prod", force);
     if (lost) return lost;
 
-    const shadow = await prepareShadow(repoPath, sha, opts.processId, "prod-deploy", note);
-    if (shadow.claimed && shadow.shadowPath) deployShadowPath = shadow.shadowPath;
-    if (shadow.error || !shadow.shadowPath) {
-      return { action: "blocked", message: `shadow: ${shadow.error}`, sha };
+    // Phased: the shadow was reset and built before the claim; resetting it again would
+    // only cost time (the upload checks the build matches this tree anyway).
+    let shadowPath = prebuiltShadowPath;
+    if (!shadowPath) {
+      const shadow = await prepareShadow(repoPath, sha, opts.processId, "prod-deploy", note);
+      if (shadow.claimed && shadow.shadowPath) deployShadowPath = shadow.shadowPath;
+      if (shadow.error || !shadow.shadowPath) {
+        return { action: "blocked", message: `shadow: ${shadow.error}`, sha };
+      }
+      shadowPath = shadow.shadowPath;
+      stopWorktreeTouch = startDeployWorktreeTouch(shadowPath, opts.processId);
     }
-    stopWorktreeTouch = startDeployWorktreeTouch(shadow.shadowPath, opts.processId);
 
     const stale = await verifyBeforeUpload(
       { target: "prod", sha, claim: heldClaim, liveAtStart: live.commit, force },
@@ -1616,10 +1725,15 @@ export async function runLocalProdDeploy(
     );
     if (stale && !force) return stale;
 
-    note(`deploy prod: running ${deployCmd}…`);
-    const run = await runDeployCommand(shadow.shadowPath, deployCmd, deployHistoryPath(repoPath), {
+    note(
+      phased
+        ? `deploy prod: uploading the ${sha.slice(0, 7)} build…`
+        : `deploy prod: running ${deployCmd}…`,
+    );
+    const run = await runDeployCommand(shadowPath, deployCmd, deployHistoryPath(repoPath), {
       shouldAbort: () => claimLost && !force,
       logMeta: { target: "prod", sha },
+      ...(phased ? { env: { DEPLOY_PHASE: "upload" } } : {}),
     });
     if (run.aborted) {
       return {
@@ -1777,13 +1891,14 @@ export async function runLocalStageDeploy(
     },
   });
 
-  // The claim's propagation wait is a fixed sleep, so the shadow reset, lint gate and
-  // import scan run inside it instead of after it. They only read the tree (an lint
-  // auto-fix lands on main, which any later deploy would ship anyway); the upload still
-  // waits for the claim below.
-  const claimP = claimOrDefer(markerBucket, tip, opts.processId, "stage", {
-    onProgress: note,
-  });
+  // With a phased deploy script the build runs here, next to the lint gate and before the
+  // claim: the claim is held only for the upload, and a tree that does not build never
+  // takes it. A one-step deploy command cannot build early, so it keeps the old overlap
+  // instead: the claim's propagation wait (a fixed sleep) runs alongside the gates.
+  const phased = isAkk ? false : await deployPhasesAt(repoPath, tip, deployCmd);
+  const startClaim = () =>
+    claimOrDefer(markerBucket, tip, opts.processId, "stage", { onProgress: note });
+  const earlyClaimP = phased ? null : startClaim();
 
   const gatesP = (async (): Promise<StageDeployResult | null> => {
     note(`deploy stage: resetting shadow to ${tip.slice(0, 7)}…`);
@@ -1793,31 +1908,58 @@ export async function runLocalStageDeploy(
     if (shadow.error || !shadow.shadowPath) {
       return { action: "blocked", message: `shadow: ${shadow.error}`, sha: tip };
     }
-    deploy.stopTouch = startDeployWorktreeTouch(shadow.shadowPath, opts.processId);
+    const shadowPath = shadow.shadowPath;
+    deploy.stopTouch = startDeployWorktreeTouch(shadowPath, opts.processId);
+
+    // The import scan is ~0.5s and runs first, so it never reads files a build is regenerating.
+    if (opts.importScan !== false) {
+      note("deploy stage: unresolved-import scan…");
+      const importGate = await unresolvedImportGate(shadowPath, tip);
+      if (importGate) return importGate;
+    }
 
     note("deploy stage: lint gate…");
-    const lintResult = await lintGate(
+    let treeTouched = false;
+    const lintP = lintGate(
       repoPath,
-      shadow.shadowPath,
+      shadowPath,
       remote,
       mainBranch,
       stageBranch,
       already,
       tip,
       opts.agent !== false,
+      () => {
+        treeTouched = true;
+      },
     );
-    if (lintResult) return lintResult;
-
-    if (opts.importScan !== false) {
-      note("deploy stage: unresolved-import scan…");
-      const importGate = await unresolvedImportGate(shadow.shadowPath, tip);
-      if (importGate) return importGate;
+    const buildP = phased ? runBuildPhase(shadowPath, deployCmd, "stage", tip, note) : null;
+    const [lintRes, buildRes] = await Promise.allSettled([lintP, buildP]);
+    if (lintRes.status === "rejected") throw lintRes.reason;
+    if (lintRes.value) return lintRes.value;
+    if (buildRes.status === "rejected") throw buildRes.reason;
+    if (buildRes.value) return buildRes.value;
+    // The lint fix path ran while the build was reading the tree. The gate only lets a deploy
+    // through when the shadow is back at `tip` and clean, but the build may have caught it
+    // mid-fix, so build again from the settled tree.
+    if (phased && treeTouched) {
+      const rebuilt = await runBuildPhase(shadowPath, deployCmd, "stage", tip, note);
+      if (rebuilt) return rebuilt;
     }
     return null;
   })();
 
   try {
-    const [claimRes, gatesRes] = await Promise.allSettled([claimP, gatesP]);
+    const gatesFirst = await Promise.allSettled([gatesP]);
+    const gatesRes = gatesFirst[0];
+    // Phased: claim only once every gate and the build passed. One-step: the claim was
+    // started alongside the gates and must be settled either way, so we release it.
+    const gatesPassed = gatesRes.status === "fulfilled" && gatesRes.value === null;
+    if (!earlyClaimP && !gatesPassed) {
+      if (gatesRes.status === "rejected") throw gatesRes.reason;
+      return gatesRes.value as StageDeployResult;
+    }
+    const [claimRes] = await Promise.allSettled([earlyClaimP ?? startClaim()]);
 
     if (claimRes.status === "fulfilled" && claimRes.value.proceed) {
       heldClaim = claimRes.value.claim;
@@ -1862,10 +2004,15 @@ export async function runLocalStageDeploy(
     );
     if (stale) return stale;
 
-    note(`deploy stage: running ${deployCmd}…`);
+    note(
+      phased
+        ? `deploy stage: uploading the ${tip.slice(0, 7)} build…`
+        : `deploy stage: running ${deployCmd}…`,
+    );
     const run = await runDeployCommand(shadow.shadowPath, deployCmd, deployHistoryPath(repoPath), {
       shouldAbort: () => claimLost,
       logMeta: { target: "stage", sha: tip },
+      ...(phased ? { env: { DEPLOY_PHASE: "upload" } } : {}),
     });
     if (run.aborted) {
       return {
