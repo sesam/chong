@@ -12,8 +12,10 @@
  *
  * Mid-upload, the holder heartbeats the claim; if another writer steals it, the upload
  * is aborted. Losers surface "deploying by <user>" in the TUI and defer. Prod can `force`
- * past a foreign claim. Stale claims expire after {@link CLAIM_STALE_MS} (~20m — longer
- * than any expected deploy, short enough that a dead process does not wedge the bucket).
+ * past a foreign claim. Stale claims expire after {@link CLAIM_STALE_MS}: the holder
+ * rewrites the claim every {@link CLAIM_HEARTBEAT_MS} for as long as it holds it, so the
+ * timeout only has to outlast a few missed heartbeats, not a whole deploy. A watch that
+ * crashes or goes offline holding the claim blocks the others for that long and no longer.
  */
 import { hostname, userInfo } from "node:os";
 import { HEX_SHA_RE } from "./runtime";
@@ -25,8 +27,13 @@ export const DEPLOY_CLAIM_KEY = "deploy-claim.json";
 /** Wait after writing a claim so concurrent writers can race and settle. */
 export const CLAIM_PROPAGATION_MS = 3_000;
 
-/** Claims older than this are treated as abandoned (process died mid-deploy). */
-export const CLAIM_STALE_MS = 20 * 60 * 1_000;
+/**
+ * Claims not rewritten for this long are treated as abandoned (the holder crashed, lost
+ * its network or went to sleep). The heartbeat gives up after 3 failed beats (~45s), so 2
+ * minutes leaves room for a slow S3 round-trip without letting a dead claim wedge the
+ * bucket. It was 20 minutes while claims also covered the build.
+ */
+export const CLAIM_STALE_MS = 2 * 60 * 1_000;
 
 /** How often the holder rewrites the claim while an upload is in flight. */
 export const CLAIM_HEARTBEAT_MS = 15_000;

@@ -1323,10 +1323,40 @@ export async function deployPhasesAt(
   repoPath: string,
   sha: string,
   deployCmd: string,
-): Promise<boolean> {
-  if (!/\bdeploy-frontend\.sh\b/.test(deployCmd)) return false;
+): Promise<DeployPhases | null> {
+  if (!/\bdeploy-frontend\.sh\b/.test(deployCmd)) return null;
   const res = await git(["show", `${sha}:scripts/deploy-frontend.sh`], repoPath);
-  return res.ok && res.out.includes("DEPLOY_PHASE");
+  if (!res.ok || !res.out.includes("DEPLOY_PHASE")) return null;
+  // `# chong-phases: build upload post` — the first split script (FRONTEND fe75b6d) had no
+  // such line and ran the post-deploy work inside its upload phase.
+  const declared = /chong-phases:([^\n]*)/.exec(res.out)?.[1]?.split(/\s+/) ?? [];
+  return { post: declared.includes("post") };
+}
+
+/** What a phased deploy script can do beyond build + upload. */
+export type DeployPhases = { post: boolean };
+
+/**
+ * `DEPLOY_PHASE=post`, after the claim is released: the work that follows a live deploy
+ * (tag push, bucket report, asset GC). Advisory, like the script's own post-deploy jobs:
+ * the bundle is already live, so a failure here is a note, never a failed deploy.
+ */
+async function runPostPhase(
+  shadowPath: string,
+  deployCmd: string,
+  target: "stage" | "prod",
+  sha: string,
+  note: (msg: string) => void,
+): Promise<void> {
+  note(`deploy ${target}: post-deploy jobs (claim already released)…`);
+  const run = await runDeployCommand(shadowPath, deployCmd, undefined, {
+    env: { DEPLOY_PHASE: "post" },
+    logMeta: { target: `${target}-post`, sha },
+  });
+  if (!run.ok) {
+    const where = run.logPath ? ` (log: ${run.logPath})` : "";
+    note(`deploy ${target}: live, but post-deploy jobs failed${where}`);
+  }
 }
 
 /**
@@ -1668,7 +1698,7 @@ export async function runLocalProdDeploy(
     dropPrebuiltShadow();
     return gate.result;
   }
-  const heldClaim = gate.claim;
+  let heldClaim = gate.claim;
 
   let claimLost = false;
   const stopHeartbeat = startClaimHeartbeat(
@@ -1752,6 +1782,26 @@ export async function runLocalProdDeploy(
       };
     }
 
+    // Same order as stage: live markers under the claim, then release it, then the
+    // bookkeeping (tags, history, Discord) and the post-deploy jobs without holding it.
+    if (markerBucket) {
+      const tipTree2 = tipTree ?? (await repo.treeOf(repoPath, sha));
+      const shaErr = await writeS3DeployedSha(markerBucket, sha);
+      if (shaErr) await alertMarkerMismatch("prod", shaErr, note);
+      if (tipTree2) {
+        const treeErr = await writeS3DeployedTree(markerBucket, tipTree2);
+        if (treeErr) await alertMarkerMismatch("prod", treeErr, note);
+      }
+    }
+
+    stopHeartbeat();
+    if (markerBucket && heldClaim) {
+      const relErr = await releaseDeployClaim(markerBucket, heldClaim);
+      if (relErr) note(`deploy prod: claim release failed (${relErr.slice(0, 80)})`);
+      heldClaim = null;
+    }
+    if (phased?.post) await runPostPhase(shadowPath, deployCmd, "prod", sha, note);
+
     const isAkk = detectVcs(repoPath)?.kind === "akk";
     const refErr = isAkk ? null : await repo.setLocalBranch(repoPath, prodBranch, sha);
     if (refErr) {
@@ -1783,16 +1833,6 @@ export async function runLocalProdDeploy(
           `deployed to production ${new Date().toISOString()}`,
         );
     if (curErr) note(`deploy prod: live, but current-prod tag failed (${curErr.slice(0, 120)})`);
-
-    if (markerBucket) {
-      const tipTree2 = tipTree ?? (await repo.treeOf(repoPath, sha));
-      const shaErr = await writeS3DeployedSha(markerBucket, sha);
-      if (shaErr) await alertMarkerMismatch("prod", shaErr, note);
-      if (tipTree2) {
-        const treeErr = await writeS3DeployedTree(markerBucket, tipTree2);
-        if (treeErr) await alertMarkerMismatch("prod", treeErr, note);
-      }
-    }
 
     const tree = await repo.treeOf(repoPath, sha);
     appendDeployHistory(repoPath, {
@@ -1891,14 +1931,12 @@ export async function runLocalStageDeploy(
     },
   });
 
-  // With a phased deploy script the build runs here, next to the lint gate and before the
-  // claim: the claim is held only for the upload, and a tree that does not build never
-  // takes it. A one-step deploy command cannot build early, so it keeps the old overlap
-  // instead: the claim's propagation wait (a fixed sleep) runs alongside the gates.
-  const phased = isAkk ? false : await deployPhasesAt(repoPath, tip, deployCmd);
-  const startClaim = () =>
-    claimOrDefer(markerBucket, tip, opts.processId, "stage", { onProgress: note });
-  const earlyClaimP = phased ? null : startClaim();
+  // The deploy claim blocks every other watch, and a holder that crashes or goes offline
+  // blocks them until the claim goes stale, so it is taken as late as possible: only after
+  // the shadow reset, the gates and (with a phased deploy script) the build all passed. A
+  // tree that does not build or lint never takes it. A one-step deploy command builds under
+  // the claim, as it must, but still claims only after the gates.
+  const phased = isAkk ? null : await deployPhasesAt(repoPath, tip, deployCmd);
 
   const gatesP = (async (): Promise<StageDeployResult | null> => {
     note(`deploy stage: resetting shadow to ${tip.slice(0, 7)}…`);
@@ -1950,16 +1988,11 @@ export async function runLocalStageDeploy(
   })();
 
   try {
-    const gatesFirst = await Promise.allSettled([gatesP]);
-    const gatesRes = gatesFirst[0];
-    // Phased: claim only once every gate and the build passed. One-step: the claim was
-    // started alongside the gates and must be settled either way, so we release it.
-    const gatesPassed = gatesRes.status === "fulfilled" && gatesRes.value === null;
-    if (!earlyClaimP && !gatesPassed) {
-      if (gatesRes.status === "rejected") throw gatesRes.reason;
-      return gatesRes.value as StageDeployResult;
-    }
-    const [claimRes] = await Promise.allSettled([earlyClaimP ?? startClaim()]);
+    const gatesFailed = await gatesP;
+    if (gatesFailed) return gatesFailed;
+    const [claimRes] = await Promise.allSettled([
+      claimOrDefer(markerBucket, tip, opts.processId, "stage", { onProgress: note }),
+    ]);
 
     if (claimRes.status === "fulfilled" && claimRes.value.proceed) {
       heldClaim = claimRes.value.claim;
@@ -1977,8 +2010,6 @@ export async function runLocalStageDeploy(
     }
     if (claimRes.status === "rejected") throw claimRes.reason;
     if (!claimRes.value.proceed) return claimRes.value.result;
-    if (gatesRes.status === "rejected") throw gatesRes.reason;
-    if (gatesRes.value) return gatesRes.value;
 
     const shadow = { shadowPath: deploy.shadowPath as string };
 
@@ -2031,6 +2062,36 @@ export async function runLocalStageDeploy(
       };
     }
 
+    // The live markers are part of the deploy, so they are written while we still hold the
+    // claim (after release, a newer deploy could already have written its own). Everything
+    // after that only records or tidies up, so the claim goes now: another watch is never
+    // held up by our tag pushes, bucket report, asset GC or Discord message.
+    if (markerBucket) {
+      const s3Err = await writeS3DeployedSha(markerBucket, tip);
+      if (s3Err) {
+        note(`deploy stage: live, but S3 marker failed (${s3Err.slice(0, 120)})`);
+        await alertMarkerMismatch("stage", s3Err, note);
+      }
+      const treeRes = await git(["rev-parse", `${tip}^{tree}`], repoPath);
+      if (treeRes.ok && treeRes.out) {
+        const treeErr = await writeS3DeployedTree(markerBucket, treeRes.out);
+        if (treeErr) {
+          note(`deploy stage: live, but S3 tree marker failed (${treeErr.slice(0, 120)})`);
+          await alertMarkerMismatch("stage", treeErr, note);
+        }
+      } else {
+        note(`deploy stage: live, but could not resolve tree for ${tip.slice(0, 7)}`);
+      }
+    }
+
+    stopHeartbeat();
+    if (markerBucket && heldClaim) {
+      const relErr = await releaseDeployClaim(markerBucket, heldClaim);
+      if (relErr) note(`deploy stage: claim release failed (${relErr.slice(0, 80)})`);
+      heldClaim = null;
+    }
+    if (phased?.post) await runPostPhase(shadow.shadowPath, deployCmd, "stage", tip, note);
+
     let refErr: string | null = null;
     if (isAkk) {
       writeLocalDeployedSha(repoPath, tip);
@@ -2053,24 +2114,6 @@ export async function runLocalStageDeploy(
           `deployed to stage ${new Date().toISOString()}`,
         );
     if (curErr) note(`deploy stage: live, but current-stage tag failed (${curErr.slice(0, 120)})`);
-
-    if (markerBucket) {
-      const s3Err = await writeS3DeployedSha(markerBucket, tip);
-      if (s3Err) {
-        note(`deploy stage: live, but S3 marker failed (${s3Err.slice(0, 120)})`);
-        await alertMarkerMismatch("stage", s3Err, note);
-      }
-      const treeRes = await git(["rev-parse", `${tip}^{tree}`], repoPath);
-      if (treeRes.ok && treeRes.out) {
-        const treeErr = await writeS3DeployedTree(markerBucket, treeRes.out);
-        if (treeErr) {
-          note(`deploy stage: live, but S3 tree marker failed (${treeErr.slice(0, 120)})`);
-          await alertMarkerMismatch("stage", treeErr, note);
-        }
-      } else {
-        note(`deploy stage: live, but could not resolve tree for ${tip.slice(0, 7)}`);
-      }
-    }
 
     const discordOk = await notifyDiscordStage(
       await formatStageDeployDiscordMessage(repoPath, tip, already),

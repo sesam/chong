@@ -5,8 +5,8 @@ import path from "node:path";
 import type { DeployClaim } from "./deploy-claim";
 import {
   defaultProdDeployCmd,
-  deployPhasesAt,
   defaultStageDeployCmd,
+  deployPhasesAt,
   ensureChongIgnored,
   formatDeployStepSuffix,
   liveTipCoversSha,
@@ -592,14 +592,20 @@ describe("deployPhasesAt — build before the claim only where the script can sp
     sh(dir, "init", "-q");
     const old = commitScript(dir, "#!/bin/sh\nvite build\n");
     const phased = commitScript(dir, '#!/bin/sh\nDEPLOY_PHASE="${DEPLOY_PHASE:-all}"\n');
-    expect(await deployPhasesAt(dir, old, cmd)).toBe(false);
-    expect(await deployPhasesAt(dir, phased, cmd)).toBe(true);
+    const withPost = commitScript(
+      dir,
+      '#!/bin/sh\n# chong-phases: build upload post\nDEPLOY_PHASE="${DEPLOY_PHASE:-all}"\n',
+    );
+    expect(await deployPhasesAt(dir, old, cmd)).toBeNull();
+    // The first split script ran its post-deploy work inside the upload phase.
+    expect(await deployPhasesAt(dir, phased, cmd)).toEqual({ post: false });
+    expect(await deployPhasesAt(dir, withPost, cmd)).toEqual({ post: true });
   });
 
   test("never splits a deploy command that is not deploy-frontend.sh", async () => {
     const dir = repo();
     sh(dir, "init", "-q");
     const sha = commitScript(dir, "#!/bin/sh\nDEPLOY_PHASE=build\n");
-    expect(await deployPhasesAt(dir, sha, "npm run deploy:stage")).toBe(false);
+    expect(await deployPhasesAt(dir, sha, "npm run deploy:stage")).toBeNull();
   });
 });
