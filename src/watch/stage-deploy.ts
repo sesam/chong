@@ -4,10 +4,9 @@
  * Replaces git-pushing `main → stage` (which burned GitHub Actions minutes) with:
  *   1. a debounce countdown after origin/main moves
  *   2. `scripts/deploy-frontend.sh ci` from a dedicated stage-deploy shadow at that tip
- *   3. advancing the **local** `stage` branch to that tip (tracking only — never pushed)
- *   4. S3 markers (`deployed-git-sha.txt` + `deployed-tree-sha.txt`) so a stray
- *      stage-branch CI run can no-op — and so watch can prefer the LIVE tip over a
- *      stale local branch / origin/prod when comparing the pipeline
+ *   3. S3 markers (`deployed-git-sha.txt` + `deployed-tree-sha.txt`) + `.chong` backup
+ *      as the deploy tip — no remote (or new local) `stage`/`prod` git branches required
+ *   4. optionally advancing a pre-existing local `stage` tracking ref (legacy only)
  *   5. Discord via the notify-discord relay (same channel as FE CI)
  *
  * Stage and prod each get their own shadow worktree (see {@link ShadowRole}) so a
@@ -201,7 +200,7 @@ export type StageDeployResult = {
   claim?: DeployClaim;
 };
 
-/** Backup marker under .chong/ (local `stage` branch is the primary tracker). */
+/** Local backup tip under .chong/ (S3 marker is primary; used when offline / unset). */
 export function localDeployedShaPath(repoPath: string): string {
   return path.join(repoPath, ".chong", "stage-deployed-sha");
 }
@@ -222,8 +221,10 @@ export function writeLocalDeployedSha(repoPath: string, sha: string): void {
 }
 
 /**
- * Point local `stage` at the deployed SHA (tracking only). Also writes the
- * `.chong` backup file. Does not touch origin/stage.
+ * Record a successful stage deploy. Always writes the `.chong` backup file.
+ * Only moves a local `stage` ref when that branch already exists — trunk-based
+ * repos should not grow env-named branches just for deploy tracking.
+ * Does not touch origin/stage.
  */
 export async function markLocalStageDeployed(
   repoPath: string,
@@ -231,7 +232,7 @@ export async function markLocalStageDeployed(
   stageBranch = STAGE_TRACK_BRANCH,
 ): Promise<string | null> {
   writeLocalDeployedSha(repoPath, sha);
-  return repo.setLocalBranch(repoPath, stageBranch, sha);
+  return repo.updateLocalBranchIfExists(repoPath, stageBranch, sha);
 }
 
 /** True when this repo has the LynxCraft local stage deploy script. */
@@ -993,7 +994,8 @@ export async function resolveLiveStageTip(
   if (live.commit) {
     const lowerBranch = branchSha?.toLowerCase() ?? null;
     const lowerFile = fileSha?.toLowerCase() ?? null;
-    if (lowerBranch !== live.commit) {
+    if (lowerBranch && lowerBranch !== live.commit) {
+      // Legacy local tracking ref only — never create stage just to sync the tip.
       const err = await markLocalStageDeployed(repoPath, live.commit, stageBranch);
       if (err && lowerFile !== live.commit) writeLocalDeployedSha(repoPath, live.commit);
     } else if (lowerFile !== live.commit) {
@@ -1039,8 +1041,9 @@ export async function resolveLiveProdTip(
     fileSha: null,
   });
   if (live.commit && localProdSha?.toLowerCase() !== live.commit) {
-    // Advance local `prod` to the live tip when safe — display + promote prompts agree.
-    await repo.setLocalBranch(repoPath, "prod", live.commit);
+    // Advance local `prod` only when that legacy tracking branch already exists.
+    // Trunk-based repos rely on the S3 marker alone — do not create env branches.
+    await repo.updateLocalBranchIfExists(repoPath, "prod", live.commit);
   }
   return live;
 }
@@ -1635,7 +1638,7 @@ export async function runLocalProdDeploy(
   const tipTreeRes = await git(["rev-parse", `${sha}^{tree}`], repoPath);
   const tipTree = tipTreeRes.ok ? tipTreeRes.out.toLowerCase() : null;
   if (liveTipCoversSha(live, sha, tipTree)) {
-    const refErr = await repo.setLocalBranch(repoPath, prodBranch, sha);
+    const refErr = await repo.updateLocalBranchIfExists(repoPath, prodBranch, sha);
     if (refErr) {
       note(`deploy prod: already live, but local ${prodBranch} ref update failed`);
     }
@@ -1803,7 +1806,7 @@ export async function runLocalProdDeploy(
     if (phased?.post) await runPostPhase(shadowPath, deployCmd, "prod", sha, note);
 
     const isAkk = detectVcs(repoPath)?.kind === "akk";
-    const refErr = isAkk ? null : await repo.setLocalBranch(repoPath, prodBranch, sha);
+    const refErr = isAkk ? null : await repo.updateLocalBranchIfExists(repoPath, prodBranch, sha);
     if (refErr) {
       note(
         `deploy prod: live, but local ${prodBranch} ref update failed (${refErr.slice(0, 120)})`,
@@ -1844,13 +1847,13 @@ export async function runLocalProdDeploy(
 
     const tagNote = tagErr ? "(release tag failed)" : `· tag \`${releaseTag}\` pushed`;
     const discordOk = await notifyDiscordStage(
-      `✅ FE prod (chong local) deployed! ${sha.slice(0, 7)} — local \`${prodBranch}\` advanced, not pushed ${tagNote}`,
+      `✅ FE prod (chong local) deployed! ${sha.slice(0, 7)} — marker updated, not pushed ${tagNote}`,
     );
     if (!discordOk) note("deploy prod: Discord notify failed");
 
     return {
       action: "deployed",
-      message: `deployed ${sha.slice(0, 7)} → production (local ${prodBranch} advanced, not pushed; ${
+      message: `deployed ${sha.slice(0, 7)} → production (marker updated, not pushed; ${
         tagErr ? "release tag failed" : `tag ${releaseTag} pushed`
       })`,
       sha,
@@ -2122,7 +2125,7 @@ export async function runLocalStageDeploy(
 
     return {
       action: "deployed",
-      message: `deployed ${tip.slice(0, 7)} → app-ci (local ${stageBranch} advanced, not pushed)`,
+      message: `deployed ${tip.slice(0, 7)} → app-ci (marker updated, not pushed)`,
       sha: tip,
     };
   } finally {

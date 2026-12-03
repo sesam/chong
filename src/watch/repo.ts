@@ -34,6 +34,11 @@ async function git(args: string[], cwd: string, env?: Record<string, string>): P
   };
 }
 
+/** True when git refused a fetch/rev because the named remote branch does not exist. */
+function isMissingRemoteRefError(err: string): boolean {
+  return /couldn't find remote ref|fatal:.*remote ref|no such ref|invalid refspec/i.test(err);
+}
+
 /**
  * Files touched by a patch, parsed from `git apply --numstat` (last tab field).
  * `-z` NUL-terminates records instead of newline-separating them, which also turns off
@@ -132,10 +137,43 @@ export const repo = {
     return r.ok ? r.out : null;
   },
 
-  /** Fetch the given branches; returns an error message on failure, else null. */
+  /**
+   * Fetch the given branches; returns an error message on failure, else null.
+   *
+   * Missing remote refs (typical for trunk-based repos that never had `stage` /
+   * `prod` on origin) are skipped — a single absent env branch must not fail the
+   * whole poll, or auto-rebase / local sync never run.
+   */
   async fetch(cwd: string, remote: string, branches: string[]): Promise<string | null> {
-    const r = await git(["fetch", "--quiet", remote, ...branches], cwd);
-    return r.ok ? null : r.err || `git fetch ${remote} failed`;
+    if (branches.length === 0) {
+      const r = await git(["fetch", "--quiet", remote], cwd);
+      return r.ok ? null : r.err || `git fetch ${remote} failed`;
+    }
+
+    // Fast path: every named branch exists on the remote.
+    const batch = await git(["fetch", "--quiet", remote, ...branches], cwd);
+    if (batch.ok) return null;
+    if (!isMissingRemoteRefError(batch.err)) {
+      return batch.err || `git fetch ${remote} failed`;
+    }
+
+    // One or more refs are absent. Fetch what we can so the head lane still updates.
+    const hardErrors: string[] = [];
+    let fetched = 0;
+    for (const branch of branches) {
+      const one = await git(["fetch", "--quiet", remote, branch], cwd);
+      if (one.ok) {
+        fetched++;
+        continue;
+      }
+      if (isMissingRemoteRefError(one.err)) continue;
+      hardErrors.push(one.err || `git fetch ${remote} ${branch} failed`);
+    }
+    if (hardErrors.length > 0) return hardErrors[0] ?? `git fetch ${remote} failed`;
+    if (fetched === 0) {
+      return `none of [${branches.join(", ")}] exist on ${remote}`;
+    }
+    return null;
   },
 
   /**
@@ -501,6 +539,21 @@ export const repo = {
     }
     const r = await git(["update-ref", `refs/heads/${branch}`, sha], cwd);
     return r.ok ? null : r.err || "update-ref failed";
+  },
+
+  /**
+   * Move an existing local branch to `sha`, or no-op when the branch is absent.
+   * Trunk-based repos should not grow local `stage`/`prod` refs just for deploy
+   * tracking — S3 markers + `.chong/*-deployed-sha` are enough.
+   */
+  async updateLocalBranchIfExists(
+    cwd: string,
+    branch: string,
+    sha: string,
+  ): Promise<string | null> {
+    const existing = await repo.localSha(cwd, branch);
+    if (!existing) return null;
+    return repo.setLocalBranch(cwd, branch, sha);
   },
 
   /**

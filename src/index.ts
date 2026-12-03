@@ -39,7 +39,8 @@ const HELP = `chong — ship change-lists to the company git backend
   chong show --latest [--repo <name>]   most recent commit on main
   chong watch [<path>] [--branches main,stage,prod] [--interval <s>] [--remote <r>]
               [--format-cmd <cmd>]      live TUI of commits queueing through the
-                                        promotion pipeline; promote between branches.
+                                        promotion pipeline; stage/prod lanes do not need
+                                        remote git branches (trunk-based: --branches main).
                                         Default: agent Auto conflicts/i18n, auto-maintain
                                         on start / every 20 commits / 2h, auto-inject local
                                         main commits onto origin (30s grace window before

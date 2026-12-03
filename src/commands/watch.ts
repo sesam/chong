@@ -9,9 +9,17 @@ import {
   DEFAULT_DEPLOY_COOLDOWN_SEC,
   ensureChongIgnored,
   hasFrontendStageDeployScript,
+  prodDeployedShaBucket,
 } from "../watch/stage-deploy";
 import { detectVcs } from "../watch/vcs";
 
+/**
+ * Default pipeline lane names. `stage` / `prod` are deploy-env labels — they do
+ * **not** have to exist as git branches on the remote. Trunk-based repos (single
+ * `main`/`dev`) keep those names so the TUI can show main→app-ci→prod gaps driven
+ * by S3 deploy markers. Pass `--branches main` (or `dev`) to omit unused lanes;
+ * auto-deploy / a configured prod marker bucket re-adds them when needed.
+ */
 const DEFAULT_BRANCHES = ["main", "stage", "prod"];
 const DEFAULT_AKK_BRANCHES = ["trunk", "stage", "prod"];
 const DEFAULT_INTERVAL_S = 15;
@@ -38,7 +46,7 @@ export async function cmdWatch(argv: string[]): Promise<void> {
   }
 
   const remote = typeof flags.remote === "string" ? flags.remote : "origin";
-  const branches =
+  let branches =
     typeof flags.branches === "string"
       ? flags.branches
           .split(",")
@@ -50,8 +58,8 @@ export async function cmdWatch(argv: string[]): Promise<void> {
   const interval = typeof flags.interval === "string" ? Number(flags.interval) : DEFAULT_INTERVAL_S;
   const intervalMs = Math.max(3, Number.isFinite(interval) ? interval : DEFAULT_INTERVAL_S) * 1000;
 
-  if (branches.length < 2) {
-    throw new Error("need at least 2 branches to form a pipeline (e.g. --branches main,prod)");
+  if (branches.length < 1) {
+    throw new Error("need at least a head branch (e.g. --branches main or --branches dev)");
   }
 
   // Node repos keep the pnpm defaults; Python/other repos get what detectRepoProfile finds
@@ -85,6 +93,15 @@ export async function cmdWatch(argv: string[]): Promise<void> {
 
   const effectiveAutoDeploy =
     autoDeployStage && (stageDeployCmd.trim() !== "" || hasFrontendStageDeployScript(repoPath));
+
+  // Trunk-based `--branches main` (or `dev`): re-attach virtual deploy lanes when this
+  // repo actually deploys. The lanes are marker-driven; no remote stage/prod required.
+  if (effectiveAutoDeploy && !branches.includes("stage")) {
+    branches = [...branches, "stage"];
+  }
+  if (prodDeployedShaBucket(repoPath) && !branches.includes("prod")) {
+    branches = [...branches, "prod"];
+  }
 
   // chong keeps per-repo state in <repo>/.chong — create it and make sure git/akk ignores it
   // before anything writes there, so it can never be swept into someone else's commit in

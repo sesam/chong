@@ -68,7 +68,8 @@ export type WatchConfig = {
   autoRebase: boolean;
   /**
    * Local stage deploy with cooldown (default true when scripts/deploy-frontend.sh exists).
-   * Does NOT git-push the stage branch — builds+uploads to app-ci from origin/main.
+   * Does NOT git-push a stage branch — builds+uploads to app-ci from origin/main.
+   * Works on trunk-based repos that have no remote `stage` ref.
    */
   autoDeployStage: boolean;
   /** Quiet seconds on origin/main before auto stage deploy (default 60). */
@@ -83,13 +84,14 @@ export type WatchConfig = {
   importScan: boolean;
   /**
    * Tip shown for the stage lane when autoDeployStage is on — normally the live
-   * S3 marker (preferred) or the local `stage` branch. Kept in sync by
-   * resolveLiveStageTip / markLocalStageDeployed.
+   * S3 marker (preferred), else a pre-existing local `stage` ref / `.chong` backup.
+   * Kept in sync by resolveLiveStageTip / markLocalStageDeployed. No remote stage
+   * branch is required.
    */
   stageDeployedSha: string | null;
   /**
    * Tip shown for the prod lane when a prod S3 marker bucket is configured and
-   * reachable. Null ⇒ fall back to `origin/prod` (branch-based comparison).
+   * reachable. Null ⇒ fall back to `origin/prod` when that remote ref exists.
    */
   prodDeployedSha: string | null;
   /** Run without a TTY / alt-screen TUI (for systemd / always-on VM daemons). */
@@ -198,19 +200,21 @@ export async function computePipeline(
     if (head) synced.push(head);
   }
 
-  // Resolve every remote branch + local stage ref in one `for-each-ref` subprocess.
+  // Resolve every remote branch + optional local stage/prod trackers in one subprocess.
   const refList = [
     ...branches.map((b) => `refs/remotes/${remote}/${b}`),
-    ...(cfg.autoDeployStage ? ["refs/heads/stage"] : []),
+    ...(cfg.autoDeployStage || branches.includes("stage") ? ["refs/heads/stage"] : []),
+    ...(cfg.prodDeployedSha || branches.includes("prod") ? ["refs/heads/prod"] : []),
   ];
   const resolvedRefs = await repo.resolveRefs(repoPath, refList);
-  const present = branches.filter((b) => resolvedRefs.has(`refs/remotes/${remote}/${b}`));
-  if (present.length === 0) {
+  const headName = branches[0];
+  const headRemote = headName ? resolvedRefs.get(`refs/remotes/${remote}/${headName}`) : undefined;
+  if (!headName || !headRemote) {
     return {
       pipeline: null,
       error:
         fetchErr ??
-        `none of [${branches.join(", ")}] exist on ${remote} — pass --branches to set the right names`,
+        `head branch "${headName ?? "?"}" is missing on ${remote} — pass --branches to set the right name (e.g. --branches main)`,
       synced,
     };
   }
@@ -222,11 +226,13 @@ export async function computePipeline(
     ghRepoCache.set(ghKey, ghRepo);
   }
 
-  const laneTips = present
+  // Trunk-based: stage/prod need not exist on the remote. Lane tips come from S3 markers
+  // / local tracking refs when present; remote refs are only required for the head lane.
+  const laneTips = branches
     .map((name) => {
       let tip = resolvedRefs.get(`refs/remotes/${remote}/${name}`) ?? "";
       // Local stage deploy: lane tip prefers the live marker / local tracker, not origin/stage.
-      if (cfg.autoDeployStage && name === "stage") {
+      if (name === "stage" && (cfg.autoDeployStage || cfg.stageDeployedSha)) {
         const localTip = cfg.stageDeployedSha ?? resolvedRefs.get("refs/heads/stage") ?? null;
         if (localTip) tip = localTip;
       }
@@ -235,6 +241,8 @@ export async function computePipeline(
       if (name === "prod" && cfg.prodDeployedSha) {
         tip = cfg.prodDeployedSha;
       }
+      // Head lane must resolve; optional env lanes may stay tip-less until the first deploy.
+      if (!tip && name === headName) tip = headRemote;
       return tip ? { name, tip } : null;
     })
     .filter((x): x is { name: string; tip: string } => x !== null);
@@ -247,7 +255,7 @@ export async function computePipeline(
         return { name, tip, short: tip.slice(0, 7), commit, ci: "unknown" };
       }),
     ),
-    repo.recentLog(repoPath, remote, laneTips[0]?.name ?? present[0], INCOMING_LIMIT),
+    repo.recentLog(repoPath, remote, laneTips[0]?.name ?? headName, INCOMING_LIMIT),
     repo.currentBranch(repoPath),
   ]);
 

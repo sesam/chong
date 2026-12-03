@@ -2,7 +2,7 @@
 
 > 冲 (chōng) — to push through, to rush forward, to clear the way.
 
-A CLI for watching and managing a git promotion pipeline (main → stage → prod). Works standalone with just git, with optional deeper integration via a Harness account.
+A CLI for watching and managing a git promotion pipeline (main → stage → prod), including trunk-based repos that only have a single `main`/`dev` branch. Deploy envs are tracked by S3 markers, not by long-lived env git branches. Works standalone with just git, with optional deeper integration via a Harness account.
 
 ## Requirements
 
@@ -31,7 +31,9 @@ Live TUI for your promotion pipeline. Point it at any git repo and it shows comm
 
 ```
 Options:
-  --branches main,stage,prod   branch names for the pipeline (default: main,stage,prod)
+  --branches main,stage,prod   pipeline lane names (default: main,stage,prod).
+                               stage/prod do not need to exist on the remote —
+                               trunk-based repos can pass --branches main (or dev)
   --interval <seconds>         poll interval (default: 15)
   --remote <name>              git remote (default: origin)
   --format-cmd <cmd>           formatter for shadow auto-fix (default: pnpm format)
@@ -46,6 +48,15 @@ Options:
   --deploy-cooldown <seconds>  quiet window on origin/main before stage deploy (default 60)
   --stage-deploy-cmd <cmd>     override deploy command (default: CI=true FORCE=1 DEPLOY_SKIP_INSTALL=1 DEPLOY_S3_TOOL=aws ./scripts/deploy-frontend.sh ci)
 ```
+
+**Trunk-based (single main/dev, no env branches):** separate long-lived `stage`/`prod`
+git branches are a conflict factory and are not required. Watch fetches whatever head
+branch exists, skips missing env refs instead of failing the poll, and drives the
+app-ci / prod lanes from S3 deploy markers (and `.chong/*-deployed-sha` backups). It
+will not create local `stage`/`prod` branches just for tracking; if a legacy local
+tracking ref already exists it is still updated. With `--branches main`, auto-deploy
+and a configured `prodDeployedShaBucket` re-attach the virtual stage/prod lanes so
+`[s]` / `[p]` keep working.
 
 ![chong watch TUI](chong-watch-tui-example.webp)
 
@@ -96,7 +107,7 @@ script. Unattended deploys of a backend are a bad default: in a serverless repo 
 secrets live in CI, a laptop `deploy:stage` can silently replace live environment variables
 with blanks and still report success.
 
-**Auto-deploy → app-ci (stage):** when `scripts/deploy-frontend.sh` exists (LynxCraft FRONTEND), watch no longer pushes `origin/stage`. Instead, after origin/main is quiet for **60s** (resets on each new commit), it builds+uploads to the CI S3/CloudFront bucket from the `stage-deploy` shadow, advances the **local** `stage` branch to that tip (tracking only), writes `deployed-git-sha.txt`, and pings Discord. Manual `[s]` deploys immediately. Local prod (`[p]` → local) uses a separate `prod-deploy` shadow, so stage and prod can upload in parallel. Disable with `--no-auto-deploy-stage`; tune with `--deploy-cooldown <s>` / `--stage-deploy-cmd <cmd>`.
+**Auto-deploy → app-ci (stage):** when `scripts/deploy-frontend.sh` exists (LynxCraft FRONTEND), watch no longer pushes `origin/stage`. Instead, after origin/main is quiet for **60s** (resets on each new commit), it builds+uploads to the CI S3/CloudFront bucket from the `stage-deploy` shadow, writes `deployed-git-sha.txt` (and the local `.chong` backup), and pings Discord. Manual `[s]` deploys immediately. Local prod (`[p]` → local) uses a separate `prod-deploy` shadow, so stage and prod can upload in parallel. Disable with `--no-auto-deploy-stage`; tune with `--deploy-cooldown <s>` / `--stage-deploy-cmd <cmd>`.
 
 **Offline agents:** install mcp-ify’s `offline-agent` (`bash offline-agent/install.sh`) so `mcpify-agent` is on PATH — then watch runs fully locally via Ollama + mcp-ify with no Cursor cloud dependency.
 
