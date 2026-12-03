@@ -1723,6 +1723,9 @@ export async function runMaintenance(
   const depsPolicy = await readDepsPolicy(shadowPath);
   const outdated = await sh(["pnpm", "outdated", "--format", "json"], shadowPath);
   let targets: string[] = [];
+  // name → installed version, so the release policy can tell a small same-shape release
+  // (short cooldown) from a bigger one.
+  const currentVersions: Record<string, string> = {};
   try {
     const data = JSON.parse(outdated.out || "{}") as Record<
       string,
@@ -1732,7 +1735,10 @@ export async function runMaintenance(
       const current = info.current ?? "";
       const latest = info.latest ?? info.wanted ?? "";
       if (!current || !latest || current === latest) continue;
-      if (major(current) === major(latest)) targets.push(`${name}@${latest}`);
+      if (major(current) === major(latest)) {
+        targets.push(`${name}@${latest}`);
+        currentVersions[name] = current;
+      }
     }
   } catch {
     targets = [];
@@ -1746,6 +1752,7 @@ export async function runMaintenance(
     targets,
     depsPolicy,
     dismissedPackages,
+    currentVersions,
   );
   if (blocked.length > 0) {
     const preview = blocked
