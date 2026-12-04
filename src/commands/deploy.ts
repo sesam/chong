@@ -8,11 +8,13 @@ import {
   runTargetDeploy,
   targetStatus,
 } from "../watch/deploy-targets";
+import { staleChongMessage } from "../watch/freshness";
 import { repo } from "../watch/repo";
+import { loadRepoDeployConfig } from "../watch/stage-deploy";
 import { detectVcs, readAkkConfig } from "../watch/vcs";
 
 const USAGE =
-  "usage: chong deploy <target> [--sha <sha>] [--yes] [--force-gate]\n       chong deploy --list";
+  "usage: chong deploy <target> [--sha <sha>] [--yes] [--force-gate] [--allow-old-chong]\n       chong deploy --list";
 
 async function revParse(cwd: string, rev: string): Promise<string | null> {
   const proc = Bun.spawn(["git", "rev-parse", "--verify", `${rev}^{commit}`], {
@@ -84,6 +86,17 @@ export async function cmdDeploy(argv: string[]): Promise<void> {
     console.error(c.dim(USAGE));
     process.exit(1);
   }
+
+  const stale = staleChongMessage(loadRepoDeployConfig(repoPath));
+  if (stale && flags["allow-old-chong"] !== true) {
+    console.error(c.red(`✗ ${stale}`));
+    console.error(c.dim("  to deploy with this chong anyway, knowingly: add --allow-old-chong"));
+    process.exit(1);
+  }
+  if (stale)
+    console.error(
+      c.yellow("⚠ deploying with a chong older than minChongBuild (--allow-old-chong)"),
+    );
 
   if (flags.yes !== true) {
     const ok = await confirm(

@@ -1,10 +1,11 @@
 import { c, parseArgs } from "../util";
 import { runWatch } from "../watch/app";
-import { assertChongFresh } from "../watch/freshness";
+import { staleChongMessage } from "../watch/freshness";
 import type { WatchConfig } from "../watch/model";
 import { repo } from "../watch/repo";
 import { detectRepoProfile } from "../watch/repo-profile";
 import { setDeployAwsProfile } from "../watch/runtime";
+import { loadRepoDeployConfig } from "../watch/stage-deploy";
 import {
   DEFAULT_DEPLOY_COOLDOWN_SEC,
   ensureChongIgnored,
@@ -39,7 +40,10 @@ export async function cmdWatch(argv: string[]): Promise<void> {
     }
     repoPath = await repo.topLevel(targetPath);
   }
-  assertChongFresh(repoPath);
+  // Too old for this repo's minChongBuild: start anyway, the watch shows it, pauses auto deploys
+  // and asks for [F] before a manual one (re-checked every poll, so a bump mid-run is caught too).
+  const stale = staleChongMessage(loadRepoDeployConfig(repoPath));
+  if (stale) console.error(c.red(`⚠ ${stale}\n  auto-deploy is paused until chong is upgraded.`));
 
   if (typeof flags["deploy-aws-profile"] === "string") {
     setDeployAwsProfile(flags["deploy-aws-profile"]);

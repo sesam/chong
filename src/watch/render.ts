@@ -12,6 +12,8 @@ export type UIState = {
   expanded: boolean; // show the queued-commit list for the selected gap
   status: string; // transient status / result line
   confirm: number | null; // gap index awaiting y/n confirmation
+  /** Set while this chong is older than the repo's minChongBuild (re-checked every poll). */
+  staleChong?: string | null;
   busy: boolean; // a promote/fetch is in flight
   newShas: ReadonlySet<string>; // remote head-lane commits first seen since watch started
   newLocalShas: ReadonlySet<string>; // local branch commits first seen since watch started
@@ -284,6 +286,14 @@ export function render(p: Pipeline, ui: UIState): string {
   out.push(
     `${c.bold(mag("chong watch"))} ${c.dim(builtLabel())} ${c.dim("·")} ${c.bold(title)}   ${status}`,
   );
+  if (ui.staleChong) {
+    out.push(
+      c.red(
+        c.bold("⚠ CHONG TOO OLD FOR THIS REPO — auto-deploy paused; manual deploys ask for [F]"),
+      ),
+    );
+    for (const line of ui.staleChong.split("\n")) out.push(c.red(`  ${line.trim()}`));
+  }
   out.push("");
 
   // ── incoming (local branch + remote head lane, merged by time)

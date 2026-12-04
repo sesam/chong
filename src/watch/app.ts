@@ -30,6 +30,7 @@ import {
   runTargetDeploy,
   targetStatus,
 } from "./deploy-targets";
+import { staleChongMessage } from "./freshness";
 import { type WatchConfig, computePipeline, enrichCI, gapHotkeys, promote } from "./model";
 import { type UIState, render } from "./render";
 import { repo } from "./repo";
@@ -44,6 +45,7 @@ import {
 import {
   defaultProdDeployCmd,
   formatDeployStepSuffix,
+  loadRepoDeployConfig,
   prodDeployedShaBucket,
   resolveLiveProdTip,
   resolveLiveStageTip,
@@ -245,6 +247,34 @@ export async function runWatch(
     worktreeOverride: null,
   };
 
+  // minChongBuild is re-checked on every poll, not only at start: an always-on watch would
+  // otherwise keep auto-deploying with a build the repo has since declared too old. While stale,
+  // auto deploys pause and a manual deploy runs only after an explicit [F].
+  let staleChong: string | null = null;
+  let staleForce: (() => void) | null = null;
+  let staleForced = false;
+  function checkChongFreshness(): void {
+    const msg = staleChongMessage(loadRepoDeployConfig(cfg.repoPath));
+    if (msg === staleChong) return;
+    staleChong = msg;
+    ui.staleChong = msg;
+    if (msg) {
+      addNotice(c.red(`✗ chong too old for this repo — auto-deploy paused. ${msg.split("\n")[0]}`));
+    } else {
+      addNotice(c.green("✓ chong meets this repo's minChongBuild — auto-deploy resumed"));
+    }
+  }
+  /** Manual deploy while stale: arm [F] (any other key cancels) instead of running. True = held. */
+  function holdForStaleChong(what: string, retry: () => void): boolean {
+    if (!staleChong || staleForced) return false;
+    staleForce = retry;
+    ui.status = c.red(
+      `✗ ${what}: this chong is older than the repo's minChongBuild. [F] deploy anyway with the old chong · any other key cancels`,
+    );
+    paint();
+    return true;
+  }
+
   const write = (s: string) => process.stdout.write(s);
 
   function paint(force = false): void {
@@ -420,7 +450,7 @@ export async function runWatch(
    * what's already live on app-ci. Additional commits reset the 60s window.
    */
   function armStageDeployCooldown(mainTip: string, reason: string): void {
-    if (!localStageDeploy || !mainTip) return;
+    if (!localStageDeploy || !mainTip || staleChong) return;
     if (cfg.stageDeployedSha && cfg.stageDeployedSha === mainTip) {
       pendingStageDeploySha = null;
       stageDeployAt = null;
@@ -566,7 +596,7 @@ export async function runWatch(
 
   /** Tick the countdown; fire deploy on the dedicated `stageQueue` when it hits zero. */
   function tickStageDeployCooldown(): void {
-    if (!localStageDeploy || stageDeploying) return;
+    if (!localStageDeploy || stageDeploying || staleChong) return;
     syncStageDeployUi();
     if (pendingStageDeploySha && stageDeployAt && Date.now() >= stageDeployAt) {
       const tip = pendingStageDeploySha;
@@ -919,6 +949,7 @@ export async function runWatch(
     if (refreshing || quitting) return;
     refreshing = true;
     try {
+      checkChongFreshness();
       await refreshOnce();
     } catch (e) {
       const msg = c.red(`✗ refresh failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -1113,6 +1144,7 @@ export async function runWatch(
     if (!pipeline) return;
     const gap = pipeline.gaps[idx];
     if (!gap) return;
+    if (holdForStaleChong(`${gap.from} → ${gap.to}`, () => void promoteGap(idx, mode))) return;
     ui.confirm = null;
 
     if ((mode === "local" || mode === "force") && gap.to === "prod" && prodDeployCmd) {
@@ -1433,7 +1465,7 @@ export async function runWatch(
   /** `auto: true` targets only: deploy a stale one after origin/main is quiet for the cooldown. */
   function tickAutoTargets(): void {
     const tip = pipeline?.lanes[0]?.tip;
-    if (!tip || targetDeploying) return;
+    if (!tip || targetDeploying || staleChong) return;
     if (tip !== autoTargetTip) {
       autoTargetTip = tip;
       autoTargetTipAt = Date.now();
@@ -1466,8 +1498,11 @@ export async function runWatch(
         const t = deployTargets[tp.sel];
         ui.targetPicker = null;
         if (t) {
-          const run = () => deployTarget(t, "manual");
-          targetQueue = targetQueue.then(run, run); // run even if the previous item rejected
+          const go = () => {
+            const run = () => deployTarget(t, "manual");
+            targetQueue = targetQueue.then(run, run); // run even if the previous item rejected
+          };
+          if (!holdForStaleChong(`deploy ${t.name}`, go)) go();
         }
       } else if (s === "n" || s === "\x1b") tp.confirm = null;
       paint();
@@ -1488,6 +1523,23 @@ export async function runWatch(
   function onKey(s: string): void {
     if (ui.modal) {
       ui.modal = null;
+      paint();
+      return;
+    }
+    if (staleForce) {
+      const go = staleForce;
+      staleForce = null;
+      if (s === "F") {
+        addNotice(c.yellow("⚠ deploying with a chong older than minChongBuild (forced with [F])"));
+        staleForced = true;
+        try {
+          go();
+        } finally {
+          staleForced = false;
+        }
+      } else {
+        ui.status = c.dim("cancelled — upgrade chong, or [F] next time to deploy with this one");
+      }
       paint();
       return;
     }

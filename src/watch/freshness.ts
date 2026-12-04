@@ -1,5 +1,4 @@
 import { buildTime } from "../version";
-import { loadRepoDeployConfig } from "./stage-deploy";
 
 /**
  * Message when this chong build is older than the repo's `minChongBuild` (an ISO timestamp in
@@ -20,10 +19,4 @@ export function staleChongMessage(
   const upgrade =
     "  upgrade: update the chong checkout, rebuild, reinstall (FRONTEND: `pnpm install:chong`), then restart.";
   return `this repo needs a chong built at or after ${cfg.minChongBuild}; yours is ${build}.${reason}\n${upgrade}`;
-}
-
-/** Throws the upgrade message when the running chong is too old for `repoPath`. */
-export function assertChongFresh(repoPath: string): void {
-  const msg = staleChongMessage(loadRepoDeployConfig(repoPath));
-  if (msg) throw new Error(msg);
 }
