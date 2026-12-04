@@ -109,3 +109,80 @@ describe("ensureShadowDepsSynced", () => {
     expect(calls).toEqual([["uv", "sync", "--frozen"]]);
   });
 });
+
+describe("ensureShadowDepsSynced: npm (package-lock.json)", () => {
+  const lock = (pkgs: Record<string, unknown>) =>
+    JSON.stringify({ lockfileVersion: 3, packages: { "": { name: "app" }, ...pkgs } });
+  const writeInstalled = (dir: string, pkgs: Record<string, unknown>) => {
+    mkdirSync(path.join(dir, "node_modules"), { recursive: true });
+    writeFileSync(path.join(dir, "node_modules", ".package-lock.json"), lock(pkgs));
+  };
+  const LOCKED = {
+    "node_modules/express": { version: "5.1.0" },
+    "node_modules/pdf-lib": { version: "1.17.1" },
+    // Another platform's native binary: never installed here, must not count as drift.
+    "node_modules/@napi-rs/canvas-darwin-arm64": { version: "0.1.80", optional: true },
+  };
+
+  test("no-op when the installed tree matches, even with no hash recorded (npm ci would wipe it)", async () => {
+    const { repo, shadow } = makePair();
+    writeFileSync(path.join(repo, "package-lock.json"), lock(LOCKED));
+    writeFileSync(path.join(shadow, "package-lock.json"), lock(LOCKED));
+    writeInstalled(repo, {
+      "node_modules/express": { version: "5.1.0" },
+      "node_modules/pdf-lib": { version: "1.17.1" },
+    });
+    const calls: string[][] = [];
+    const r = await ensureShadowDepsSynced(repo, shadow, {
+      installer: async (cmd) => {
+        calls.push(cmd);
+        return { ok: true, err: "" };
+      },
+      hasBin: (b) => b === "npm",
+    });
+    expect(r.action).toBe("noop");
+    expect(calls).toEqual([]);
+    expect(readDepsSyncState(repo).npmLockHash).toBeTruthy();
+  });
+
+  test("runs npm ci in the checkout when a commit added a package (the VM case)", async () => {
+    const { repo, shadow } = makePair();
+    writeFileSync(path.join(repo, "package-lock.json"), lock(LOCKED));
+    writeFileSync(path.join(shadow, "package-lock.json"), lock(LOCKED));
+    writeInstalled(repo, { "node_modules/express": { version: "5.1.0" } }); // pdf-lib missing
+    const calls: Array<{ cmd: string[]; cwd: string }> = [];
+    const r = await ensureShadowDepsSynced(repo, shadow, {
+      installer: async (cmd, cwd) => {
+        calls.push({ cmd, cwd });
+        return { ok: true, err: "" };
+      },
+      hasBin: (b) => b === "npm",
+    });
+    expect(r.action).toBe("synced-repo");
+    expect(calls).toEqual([{ cmd: ["npm", "ci", "--no-audit", "--no-fund"], cwd: repo }]);
+  });
+
+  test("diverged shadow lockfile installs inside the shadow only, never the checkout", async () => {
+    const { repo, shadow } = makePair();
+    writeFileSync(
+      path.join(repo, "package-lock.json"),
+      lock({ "node_modules/express": { version: "5.0.0" } }),
+    );
+    writeFileSync(path.join(shadow, "package-lock.json"), lock(LOCKED));
+    writeInstalled(repo, { "node_modules/express": { version: "5.0.0" } });
+    symlinkSync(path.join(repo, "node_modules"), path.join(shadow, "node_modules"));
+    const calls: Array<{ cmd: string[]; cwd: string }> = [];
+    const r = await ensureShadowDepsSynced(repo, shadow, {
+      allowShadowInstall: true,
+      installer: async (cmd, cwd) => {
+        calls.push({ cmd, cwd });
+        return { ok: true, err: "" };
+      },
+      hasBin: (b) => b === "npm",
+    });
+    expect(r.action).toBe("synced-shadow");
+    expect(calls).toEqual([{ cmd: ["npm", "ci", "--no-audit", "--no-fund"], cwd: shadow }]);
+    expect(existsSync(path.join(shadow, "node_modules"))).toBe(false); // symlink gone, install made it
+    expect(existsSync(path.join(repo, "node_modules", ".package-lock.json"))).toBe(true);
+  });
+});

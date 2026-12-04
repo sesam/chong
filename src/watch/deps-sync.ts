@@ -15,6 +15,12 @@
  *   - Shadow lockfile differs from source lockfile (e.g. source is on an older branch) and
  *     `allowShadowInstall` is true ⇒ replaces only the shadow's symlink with a shadow-local
  *     frozen install so the deploy ships the exact dependency graph of the target commit.
+ *
+ * npm (`package-lock.json`, parcele-be) differs in one way: `npm ci` wipes node_modules, so a
+ * missing hash record must not trigger it. npm's own record of the installed tree
+ * (`node_modules/.package-lock.json`) is compared with the lockfile instead; only real drift
+ * installs. On an always-on VM that is what keeps a deploy from refusing (or shipping) a tree
+ * that lacks the packages a new commit added.
  */
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
@@ -26,14 +32,43 @@ const SYNC_TIMEOUT_MS = 10 * 60 * 1000;
 export type DepsSyncState = {
   pnpmLockHash?: string;
   uvLockHash?: string;
+  npmLockHash?: string;
   updatedAt?: string;
 };
 
 export type DepsSyncResult = {
   action: "noop" | "synced-repo" | "synced-shadow" | "skipped" | "error";
-  tool?: "pnpm" | "uv";
+  tool?: "pnpm" | "uv" | "npm";
   message: string;
 };
+
+type LockPackages = Record<string, { version?: string; optional?: boolean; link?: boolean }>;
+
+function readLockPackages(file: string): LockPackages | null {
+  try {
+    const j = JSON.parse(readFileSync(file, "utf8")) as { packages?: LockPackages };
+    return j.packages ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when `<dir>/node_modules` holds every non-optional package of `<dir>/package-lock.json`
+ * at its locked version, per npm's hidden lockfile. Optional entries are skipped: they are the
+ * other platforms' native binaries, which npm never installs on this one.
+ */
+export function npmTreeMatchesLock(dir: string): boolean {
+  const lock = readLockPackages(path.join(dir, "package-lock.json"));
+  const installed = readLockPackages(path.join(dir, "node_modules", ".package-lock.json"));
+  if (!lock || !installed) return false;
+  for (const [key, pkg] of Object.entries(lock)) {
+    if (!key || pkg.optional || pkg.link) continue;
+    const have = installed[key];
+    if (!have || (pkg.version && have.version !== pkg.version)) return false;
+  }
+  return true;
+}
 
 export function hashFileSync(filePath: string): string | null {
   try {
@@ -235,5 +270,67 @@ export async function ensureShadowDepsSynced(
     });
   }
 
-  return { action: "noop", message: "no pnpm-lock.yaml or uv.lock" };
+  // ── Node / npm
+  const shadowNpmHash = hashFileSync(path.join(shadowPath, "package-lock.json"));
+  if (shadowNpmHash) {
+    if (!hasBin("npm")) {
+      return { action: "skipped", tool: "npm", message: "npm not on PATH" };
+    }
+    return withRepoLock(repoPath, async () => {
+      const repoNpmHash = hashFileSync(path.join(repoPath, "package-lock.json"));
+      const state = readDepsSyncState(repoPath);
+
+      if (repoNpmHash === shadowNpmHash) {
+        if (npmTreeMatchesLock(repoPath)) {
+          if (state.npmLockHash !== shadowNpmHash) {
+            writeDepsSyncState(repoPath, { ...state, npmLockHash: shadowNpmHash });
+          }
+          return { action: "noop", tool: "npm", message: "node_modules matches package-lock.json" };
+        }
+        opts.onProgress?.(
+          "deps sync: node_modules differs from package-lock.json — running npm ci…",
+        );
+        const r = await run(["npm", "ci", "--no-audit", "--no-fund"], repoPath);
+        if (!r.ok) {
+          return { action: "error", tool: "npm", message: `npm ci failed: ${r.err}` };
+        }
+        writeDepsSyncState(repoPath, { ...state, npmLockHash: shadowNpmHash });
+        return {
+          action: "synced-repo",
+          tool: "npm",
+          message: "synced node_modules with package-lock.json",
+        };
+      }
+
+      if (!opts.allowShadowInstall) {
+        return {
+          action: "skipped",
+          tool: "npm",
+          message: "shadow package-lock.json differs from source checkout — skipped repo install",
+        };
+      }
+      opts.onProgress?.(
+        "deps sync: shadow package-lock.json differs from checkout — npm ci inside deploy shadow…",
+      );
+      unlinkIfSymlink(path.join(shadowPath, "node_modules"));
+      if (npmTreeMatchesLock(shadowPath)) {
+        return {
+          action: "noop",
+          tool: "npm",
+          message: "shadow node_modules matches package-lock.json",
+        };
+      }
+      const r = await run(["npm", "ci", "--no-audit", "--no-fund"], shadowPath);
+      if (!r.ok) {
+        return { action: "error", tool: "npm", message: `shadow npm ci failed: ${r.err}` };
+      }
+      return {
+        action: "synced-shadow",
+        tool: "npm",
+        message: "installed exact shadow node_modules",
+      };
+    });
+  }
+
+  return { action: "noop", message: "no pnpm-lock.yaml, uv.lock or package-lock.json" };
 }
