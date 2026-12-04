@@ -178,11 +178,19 @@ export async function runWatch(
   const autoTargetTried = new BoundedSet<string>(1000);
   let autoTargetTip: string | null = null;
   let autoTargetTipAt = 0;
-  void resolveDeployTargets(cfg.repoPath).then((r) => {
+  // Re-read on every origin/main tip change and before each auto deploy, not just at start: an
+  // always-on watch otherwise keeps running a target `cmd` the repo has since changed (parcele-be,
+  // 2026-12-04: `npm run deploy:stage` was removed, the VM watcher kept calling it).
+  let lastTargetErrors = "";
+  const refreshDeployTargets = async (): Promise<DeployTarget[]> => {
+    const r = await resolveDeployTargets(cfg.repoPath);
     deployTargets = r.targets;
-    for (const e of r.errors) addNotice(c.yellow(`⚠ targets: ${e}`));
-    paint();
-  });
+    const errs = r.errors.join("\n");
+    if (errs !== lastTargetErrors) for (const e of r.errors) addNotice(c.yellow(`⚠ targets: ${e}`));
+    lastTargetErrors = errs;
+    return r.targets;
+  };
+  void refreshDeployTargets().then(() => paint());
   const stageDeployCmd = resolveStageDeployCmd(cfg.repoPath, cfg.stageDeployCmd);
   const localStageDeploy = cfg.autoDeployStage && !!stageDeployCmd;
   // Null when this repo has no way to deploy prod locally. The prod prompt then falls back
@@ -1425,20 +1433,24 @@ export async function runWatch(
   /** `auto: true` targets only: deploy a stale one after origin/main is quiet for the cooldown. */
   function tickAutoTargets(): void {
     const tip = pipeline?.lanes[0]?.tip;
-    if (!tip || targetDeploying || !deployTargets.some((t) => t.auto)) return;
+    if (!tip || targetDeploying) return;
     if (tip !== autoTargetTip) {
       autoTargetTip = tip;
       autoTargetTipAt = Date.now();
+      void refreshDeployTargets(); // config may have changed with the new commits
       return;
     }
+    if (!deployTargets.some((t) => t.auto)) return;
     if (Date.now() - autoTargetTipAt < cfg.deployCooldownSec * 1000) return;
     const t = deployTargets.find((x) => x.auto && !autoTargetTried.has(`${x.name}@${tip}`));
     if (!t) return;
     autoTargetTried.add(`${t.name}@${tip}`);
     const run = async () => {
       try {
-        const st = await targetStatus(cfg.repoPath, t, tip);
-        if (st.stale && !st.claim) await deployTarget(t, "auto");
+        const fresh = (await refreshDeployTargets()).find((x) => x.name === t.name && x.auto);
+        if (!fresh) return; // removed, or no longer auto, since the last read
+        const st = await targetStatus(cfg.repoPath, fresh, tip);
+        if (st.stale && !st.claim) await deployTarget(fresh, "auto");
       } catch (e) {
         addNotice(c.red(`✗ ${t.name} auto-deploy: ${e instanceof Error ? e.message : String(e)}`));
       }
