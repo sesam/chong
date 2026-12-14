@@ -570,16 +570,15 @@ export function defaultProdDeployCmd(repoPath: string): string | null {
   const configured = loadRepoDeployConfig(repoPath).prodDeployCmd?.trim();
   if (configured) return rejectUnsafeConfiguredCmd(repoPath, "prodDeployCmd", configured);
 
-  const pkg = packageJsonProdDeploy(repoPath);
-  if (pkg) return pkg;
-
   if (hasFrontendStageDeployScript(repoPath)) {
     // Same flags as the stage command — FORCE skips the tty prompt, CI makes pnpm
-    // non-interactive. The upload tool is auto-detected by the script.
+    // non-interactive, DEPLOY_SKIP_INSTALL relies on the deploy-shadow node_modules symlink.
+    // Preferred over package.json's `deploy:prod` so phased DEPLOY_PHASE=build/upload/post
+    // and non-interactive FORCE=1 work reliably on FRONTEND.
     return "CI=true FORCE=1 DEPLOY_SKIP_INSTALL=1 ./scripts/deploy-frontend.sh prod";
   }
 
-  return null;
+  return packageJsonProdDeploy(repoPath);
 }
 
 /**

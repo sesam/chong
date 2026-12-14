@@ -269,6 +269,18 @@ describe("configured deploy command validation — shell metacharacter injection
     );
   });
 
+  test("prefers scripts/deploy-frontend.sh prod over package.json deploy:prod", () => {
+    const dir = repo();
+    asFrontend(dir);
+    writeFileSync(
+      path.join(dir, "package.json"),
+      JSON.stringify({ scripts: { "deploy:prod": "./scripts/deploy-frontend.sh prod" } }),
+    );
+    expect(defaultProdDeployCmd(dir)).toBe(
+      "CI=true FORCE=1 DEPLOY_SKIP_INSTALL=1 ./scripts/deploy-frontend.sh prod",
+    );
+  });
+
   const metacharacterCases: Array<[string, string]> = [
     ["semicolon", "make ship; rm -rf /"],
     ["pipe", "make ship | tee /tmp/x"],
