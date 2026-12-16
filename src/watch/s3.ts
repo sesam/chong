@@ -1,5 +1,6 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 /**
  * Lightweight S3 object transport for chong's tiny markers (`deployed-git-sha.txt`,
@@ -445,4 +446,314 @@ export async function s3DeleteObject(
     }
   }
   return awsDeleteObject(bucket, key, timeoutMs);
+}
+
+// ── Conditional S3 operations (atomic deploy claims via ETag / If-None-Match / If-Match) ──
+
+export type S3ObjectMeta = {
+  text: string;
+  etag?: string;
+  /** S3 server-side LastModified timestamp (epoch ms), immune to local laptop clock skew. */
+  lastModifiedMs?: number;
+};
+
+export type S3ReadMetaResult =
+  | { ok: true; obj: S3ObjectMeta | null }
+  | { ok: false; error: string };
+
+export type S3WriteCondition = { ifNoneMatch: "*" } | { ifMatch: string } | "unconditional";
+
+export type S3ConditionalWriteResult =
+  | { ok: true; etag?: string }
+  | { ok: false; preconditionFailed: true; error: string }
+  | { ok: false; preconditionFailed?: false; error: string };
+
+export type S3ConditionalOps = {
+  readWithMeta(bucket: string, key: string, timeoutMs?: number): Promise<S3ReadMetaResult>;
+  writeConditional(
+    bucket: string,
+    key: string,
+    body: string,
+    condition: S3WriteCondition,
+    timeoutMs?: number,
+  ): Promise<S3ConditionalWriteResult>;
+  deleteConditional(
+    bucket: string,
+    key: string,
+    ifMatchEtag?: string,
+    timeoutMs?: number,
+  ): Promise<string | null>;
+};
+
+let customConditionalOps: S3ConditionalOps | null = null;
+
+/** Test hook to inject an atomic conditional S3 store (ETag / 412 / LastModified). */
+export function setS3ConditionalOpsForTest(ops: S3ConditionalOps | null): void {
+  customConditionalOps = ops;
+}
+
+function isPreconditionError(errText: string): boolean {
+  return /PreconditionFailed|ConditionalRequestConflict|\(412\)|\(409\)/i.test(errText);
+}
+
+function isUnknownIfOption(errText: string): boolean {
+  return /Unknown options:.*--if-/i.test(errText);
+}
+
+async function awsS3ApiGetObject(
+  bucket: string,
+  key: string,
+  timeoutMs = S3_OP_TIMEOUT_MS,
+): Promise<S3ReadMetaResult> {
+  const tmpFile = path.join(tmpdir(), `chong-s3get-${process.pid}-${randomUUID()}`);
+  try {
+    const proc = Bun.spawn(
+      ["aws", "s3api", "get-object", "--bucket", bucket, "--key", key, tmpFile],
+      {
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: timeoutMs,
+        env: deployAwsEnv(process.env, { AWS_PAGER: "" }),
+      },
+    );
+    const [out, err, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (proc.signalCode !== null && proc.killed) {
+      return {
+        ok: false,
+        error: `aws s3api get-object timed out after ${Math.round(timeoutMs / 1000)}s`,
+      };
+    }
+    if (code !== 0) {
+      const msg = err.trim();
+      if (!msg || /\b(NoSuchKey|404|Not\s*Found|does not exist)\b/i.test(msg)) {
+        return { ok: true, obj: null };
+      }
+      return { ok: false, error: msg };
+    }
+    const text = readFileSync(tmpFile, "utf8");
+    let etag: string | undefined;
+    let lastModifiedMs: number | undefined;
+    try {
+      const meta = JSON.parse(out) as { ETag?: string; LastModified?: string };
+      if (typeof meta.ETag === "string" && meta.ETag) etag = meta.ETag;
+      if (typeof meta.LastModified === "string") {
+        const parsed = Date.parse(meta.LastModified);
+        if (!Number.isNaN(parsed)) lastModifiedMs = parsed;
+      }
+    } catch {
+      /* metadata parse is best-effort */
+    }
+    return { ok: true, obj: { text, etag, lastModifiedMs } };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  } finally {
+    try {
+      unlinkSync(tmpFile);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+async function awsS3ApiPutObject(
+  bucket: string,
+  key: string,
+  body: string,
+  condition: S3WriteCondition,
+  timeoutMs = S3_OP_TIMEOUT_MS,
+): Promise<S3ConditionalWriteResult> {
+  const tmpFile = path.join(tmpdir(), `chong-s3put-${process.pid}-${randomUUID()}`);
+  try {
+    writeFileSync(tmpFile, body, { mode: 0o600 });
+    const args = [
+      "aws",
+      "s3api",
+      "put-object",
+      "--bucket",
+      bucket,
+      "--key",
+      key,
+      "--body",
+      tmpFile,
+      "--cache-control",
+      "no-store",
+      "--content-type",
+      key.endsWith(".json") ? "application/json" : "text/plain",
+    ];
+    if (condition !== "unconditional") {
+      if ("ifNoneMatch" in condition) {
+        args.push("--if-none-match", condition.ifNoneMatch);
+      } else {
+        args.push("--if-match", condition.ifMatch);
+      }
+    }
+    const proc = Bun.spawn(args, {
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: timeoutMs,
+      env: deployAwsEnv(process.env, { AWS_PAGER: "" }),
+    });
+    const [out, err, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (proc.signalCode !== null && proc.killed) {
+      return {
+        ok: false,
+        error: `aws s3api put-object timed out after ${Math.round(timeoutMs / 1000)}s`,
+      };
+    }
+    if (code !== 0) {
+      const msg = err.trim() || `aws s3api put-object failed (${code})`;
+      if (isPreconditionError(msg)) {
+        return { ok: false, preconditionFailed: true, error: msg };
+      }
+      if (condition !== "unconditional" && isUnknownIfOption(msg)) {
+        // Older AWS CLI without conditional-write flags: degrade to unconditional write
+        // (the caller's settle wait + read-back verification still guards against races).
+        const fbErr = await s3WriteText(bucket, key, body, timeoutMs);
+        return fbErr ? { ok: false, error: fbErr } : { ok: true };
+      }
+      return { ok: false, error: msg };
+    }
+    let etag: string | undefined;
+    try {
+      const meta = JSON.parse(out) as { ETag?: string };
+      if (typeof meta.ETag === "string" && meta.ETag) etag = meta.ETag;
+    } catch {
+      /* ignore */
+    }
+    return { ok: true, etag };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  } finally {
+    try {
+      unlinkSync(tmpFile);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+async function awsS3ApiDeleteObject(
+  bucket: string,
+  key: string,
+  ifMatchEtag: string,
+  timeoutMs = S3_OP_TIMEOUT_MS,
+): Promise<string | null> {
+  try {
+    const proc = Bun.spawn(
+      [
+        "aws",
+        "s3api",
+        "delete-object",
+        "--bucket",
+        bucket,
+        "--key",
+        key,
+        "--if-match",
+        ifMatchEtag,
+      ],
+      {
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: timeoutMs,
+        env: deployAwsEnv(process.env, { AWS_PAGER: "" }),
+      },
+    );
+    const [_out, err, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (proc.signalCode !== null && proc.killed) {
+      return `aws s3api delete-object timed out after ${Math.round(timeoutMs / 1000)}s`;
+    }
+    if (code === 0) return null;
+    const msg = err.trim() || `aws s3api delete-object failed (${code})`;
+    // 412 means another writer replaced the claim — leave their live claim untouched!
+    if (isPreconditionError(msg) || /\b(NoSuchKey|404|Not\s*Found)\b/i.test(msg)) {
+      return null;
+    }
+    if (isUnknownIfOption(msg)) {
+      return s3DeleteObject(bucket, key, timeoutMs);
+    }
+    return msg;
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
+  }
+}
+
+/**
+ * Read an S3 object along with its authoritative `ETag` and S3 server `LastModified`.
+ * Uses fast native `S3Client` on the common 404/absent path (zero Python overhead during
+ * 15s idle polling) and `aws s3api get-object` when an object actually exists.
+ */
+export async function s3ReadObjectWithMeta(
+  bucket: string,
+  key: string,
+  timeoutMs = S3_OP_TIMEOUT_MS,
+): Promise<S3ReadMetaResult> {
+  if (customConditionalOps) return customConditionalOps.readWithMeta(bucket, key, timeoutMs);
+  if (isSpawnMocked() || customClientFactory) {
+    const res = await s3ReadTextDetailed(bucket, key, timeoutMs);
+    if (!res.ok) return res;
+    return { ok: true, obj: res.text === null ? null : { text: res.text } };
+  }
+  const client = getNativeClient(bucket);
+  if (client) {
+    try {
+      await withOpTimeout(client.file(key).text(), timeoutMs, `s3 get ${bucket}/${key}`);
+      // Object exists — fetch atomic body + ETag + LastModified via s3api.
+    } catch (err) {
+      if (isS3NotFoundError(err)) return { ok: true, obj: null };
+      if (isS3StructuralRedirect(err)) nativeDisabledBuckets.add(bucket);
+    }
+  }
+  return awsS3ApiGetObject(bucket, key, timeoutMs);
+}
+
+/**
+ * Write an S3 object with optional atomic `If-None-Match: *` (create) or `If-Match: <etag>` (CAS).
+ */
+export async function s3WriteTextConditional(
+  bucket: string,
+  key: string,
+  value: string,
+  condition: S3WriteCondition,
+  timeoutMs = S3_OP_TIMEOUT_MS,
+): Promise<S3ConditionalWriteResult> {
+  const body = value.endsWith("\n") || value === "" ? value : `${value}\n`;
+  if (customConditionalOps) {
+    return customConditionalOps.writeConditional(bucket, key, body, condition, timeoutMs);
+  }
+  if (isSpawnMocked() || customClientFactory) {
+    const err = await s3WriteText(bucket, key, body, timeoutMs);
+    return err ? { ok: false, error: err } : { ok: true };
+  }
+  return awsS3ApiPutObject(bucket, key, body, condition, timeoutMs);
+}
+
+/**
+ * Delete an S3 object, guarded by `If-Match: <etag>` when an ETag is known so we can
+ * never accidentally delete a newer claim acquired by another user.
+ */
+export async function s3DeleteObjectConditional(
+  bucket: string,
+  key: string,
+  ifMatchEtag?: string,
+  timeoutMs = S3_OP_TIMEOUT_MS,
+): Promise<string | null> {
+  if (customConditionalOps) {
+    return customConditionalOps.deleteConditional(bucket, key, ifMatchEtag, timeoutMs);
+  }
+  if (!ifMatchEtag || isSpawnMocked() || customClientFactory) {
+    return s3DeleteObject(bucket, key, timeoutMs);
+  }
+  return awsS3ApiDeleteObject(bucket, key, ifMatchEtag, timeoutMs);
 }

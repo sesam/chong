@@ -12,6 +12,14 @@ import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "../util";
 import { fenceUntrustedText, scrubbedAgentEnv } from "./agent";
+import {
+  acquireDeployClaim,
+  formatDeployClaim,
+  heartbeatDeployClaim,
+  isClaimStale,
+  makeDeployClaim,
+  releaseDeployClaim,
+} from "./deploy-claim";
 import { parseEnvFile, redactValues } from "./deploy-targets";
 import { readDepsPolicy } from "./deps-policy";
 import { ensureShadowDepsSynced, npmTreeMatchesLock } from "./deps-sync";
@@ -20,7 +28,13 @@ import { addedLineNumbers, findUntranslated } from "./i18n-scan";
 import { splitArgv } from "./repo-config";
 import { detectRepoProfile } from "./repo-profile";
 import { runChecks } from "./run-checks";
-import { resetS3Cache, s3ReadText, setS3ClientFactoryForTest } from "./s3";
+import {
+  type S3ConditionalOps,
+  resetS3Cache,
+  s3ReadText,
+  setS3ClientFactoryForTest,
+  setS3ConditionalOpsForTest,
+} from "./s3";
 import { ensureChongIgnored, verifyBeforeUpload } from "./stage-deploy";
 import { collectSpecifiers } from "./unresolved-imports";
 import { parseAkkLog, sameSha } from "./vcs";
@@ -40,6 +54,7 @@ function makeTmp(prefix: string): string {
 
 afterEach(() => {
   setS3ClientFactoryForTest(null);
+  setS3ConditionalOpsForTest(null);
   resetS3Cache();
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
@@ -350,5 +365,123 @@ describe("multi-machine hardening, npm profile, akk 5.1 & mcpify-agent", () => {
     const r = parseArgs(["--deploy-only", "/repo/path"]);
     expect(r.flags["deploy-only"]).toBe(true);
     expect(r.positional).toEqual(["/repo/path"]);
+  });
+});
+
+function makeAtomicS3Mock() {
+  const objects = new Map<string, { text: string; etag: string; lastModifiedMs: number }>();
+  let seq = 0;
+  const ops: S3ConditionalOps = {
+    async readWithMeta(bucket, key) {
+      const obj = objects.get(`${bucket}/${key}`);
+      return { ok: true, obj: obj ? { ...obj } : null };
+    },
+    async writeConditional(bucket, key, body, condition) {
+      const k = `${bucket}/${key}`;
+      const cur = objects.get(k);
+      if (condition !== "unconditional") {
+        if ("ifNoneMatch" in condition && cur) {
+          return { ok: false, preconditionFailed: true, error: "PreconditionFailed (412)" };
+        }
+        if ("ifMatch" in condition && (!cur || cur.etag !== condition.ifMatch)) {
+          return { ok: false, preconditionFailed: true, error: "PreconditionFailed (412)" };
+        }
+      }
+      seq += 1;
+      const etag = `"etag-${seq}"`;
+      objects.set(k, { text: body, etag, lastModifiedMs: Date.now() });
+      return { ok: true, etag };
+    },
+    async deleteConditional(bucket, key, ifMatchEtag) {
+      const k = `${bucket}/${key}`;
+      const cur = objects.get(k);
+      if (!cur) return null;
+      if (ifMatchEtag && cur.etag !== ifMatchEtag) return null; // 412 — leave newer claim alone
+      objects.delete(k);
+      return null;
+    },
+  };
+  return { objects, ops };
+}
+
+describe("atomic S3 conditional deploy claims (multi-user safety)", () => {
+  const bucket = "atomic-claim-bucket";
+  const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+  test("two concurrent users racing If-None-Match: * — strictly one wins, loser defers cleanly", async () => {
+    const { ops } = makeAtomicS3Mock();
+    setS3ConditionalOpsForTest(ops);
+
+    const [a, b] = await Promise.all([
+      acquireDeployClaim(bucket, sha, "user-a-uuid", { waitMs: 0 }),
+      acquireDeployClaim(bucket, sha, "user-b-uuid", { waitMs: 0 }),
+    ]);
+    expect([a.ok, b.ok].filter(Boolean).length).toBe(1);
+    const loser = a.ok ? b : a;
+    expect(loser.ok).toBe(false);
+    if (!loser.ok) expect(loser.reason).toBe("held");
+  });
+
+  test("two concurrent users taking over a stale claim via If-Match — strictly one wins", async () => {
+    const { objects, ops } = makeAtomicS3Mock();
+    setS3ConditionalOpsForTest(ops);
+
+    const stale = makeDeployClaim(sha, "crashed-user");
+    objects.set(`${bucket}/deploy-claim.json`, {
+      text: formatDeployClaim(stale),
+      etag: '"etag-stale"',
+      lastModifiedMs: Date.now() - 10 * 60 * 1_000, // 10 min ago per S3 server clock
+    });
+
+    const [a, b] = await Promise.all([
+      acquireDeployClaim(bucket, sha, "user-a-uuid", { waitMs: 0 }),
+      acquireDeployClaim(bucket, sha, "user-b-uuid", { waitMs: 0 }),
+    ]);
+    expect([a.ok, b.ok].filter(Boolean).length).toBe(1);
+  });
+
+  test("CAS heartbeat detects theft immediately and CAS release never deletes a rival's live claim", async () => {
+    const { objects, ops } = makeAtomicS3Mock();
+    setS3ConditionalOpsForTest(ops);
+
+    const acq = await acquireDeployClaim(bucket, sha, "user-a-uuid", { waitMs: 0 });
+    expect(acq.ok).toBe(true);
+    if (!acq.ok) return;
+    expect(acq.claim.etag).toBeTruthy();
+
+    // Heartbeat succeeds and rotates ETag while we own it.
+    const prevEtag = acq.claim.etag;
+    expect(await heartbeatDeployClaim(bucket, acq.claim)).toBe(true);
+    expect(acq.claim.etag).not.toBe(prevEtag);
+
+    // Another user force-overwrites the claim.
+    const forced = await acquireDeployClaim(bucket, sha, "user-b-uuid", {
+      force: true,
+      waitMs: 0,
+    });
+    expect(forced.ok).toBe(true);
+
+    // User A's next heartbeat fails atomically (412) without clobbering User B.
+    expect(await heartbeatDeployClaim(bucket, acq.claim)).toBe(false);
+    // User A's release uses If-Match with User A's old ETag and leaves User B's claim intact!
+    await releaseDeployClaim(bucket, acq.claim);
+    expect(objects.get(`${bucket}/deploy-claim.json`)?.text).toContain("user-b-uuid");
+  });
+
+  test("isClaimStale trusts S3 server LastModified over a skewed local laptop clock", () => {
+    const now = Date.now();
+    // Laptop clock is 10 minutes behind, writing an old `at`, but S3 LastModified is fresh (10s ago).
+    const skewedFresh = {
+      ...makeDeployClaim(sha, "skewed-laptop", new Date(now - 10 * 60 * 1_000)),
+      serverAtMs: now - 10_000,
+    };
+    expect(isClaimStale(skewedFresh, now)).toBe(false);
+
+    // Laptop clock is 10 minutes ahead, writing a future `at`, but S3 LastModified is 5m old (stale).
+    const skewedStale = {
+      ...makeDeployClaim(sha, "future-laptop", new Date(now + 10 * 60 * 1_000)),
+      serverAtMs: now - 5 * 60 * 1_000,
+    };
+    expect(isClaimStale(skewedStale, now)).toBe(true);
   });
 });
