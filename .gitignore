@@ -12,4 +12,3 @@ dist/
 !.claude/hooks/
 .claude/hooks/*
 !.claude/hooks/git-guard.ts
-server/.dry/
