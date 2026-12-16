@@ -327,9 +327,12 @@ async function graphqlCheckStatesBatch(
     observeGraphqlRateLimit(body.data?.rateLimit);
     const repoObj = body.data?.repository;
     if (!repoObj) return null;
+    const hasErrors = Array.isArray(body.errors) && body.errors.length > 0;
     const out = new Map<string, CIState>();
     for (let i = 0; i < valid.length; i++) {
       const node = repoObj[`c${i}`];
+      // Don't cache errored/forbidden null nodes as "none" — leave them unset so REST/CLI can retry.
+      if (!node && hasErrors) continue;
       out.set(valid[i], node ? aggregateGraphqlRollup(node.statusCheckRollup) : "none");
     }
     return out;
@@ -383,6 +386,10 @@ export async function fetchDismissedPackageNames(slug: string, cwd: string): Pro
           signal: AbortSignal.timeout(GH_HTTP_TIMEOUT_MS),
         });
         observeRestHeaders(res.headers);
+        if (res.status === 401) {
+          cachedToken = null;
+          throw new Error("401 unauthorized");
+        }
         if (!res.ok) break;
         const rows = (await res.json()) as Array<{ dependency?: { package?: { name?: string } } }>;
         for (const row of rows) {

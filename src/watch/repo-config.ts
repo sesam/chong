@@ -55,10 +55,33 @@ export function filterByGlobs(files: string[], globs: string[] | string | undefi
   return files.filter((f) => matchesAnyGlob(f, globs));
 }
 
-/** Split a command line into argv, honouring simple "double" / 'single' quotes. No shell. */
+/** Split a command line into argv, honouring simple "double" / 'single' quotes (including `--flag="a b"`). No shell. */
 export function splitArgv(cmd: string): string[] {
   const out: string[] = [];
-  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
-  for (const m of cmd.matchAll(re)) out.push(m[1] ?? m[2] ?? m[3]);
+  let cur = "";
+  let inToken = false;
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+    } else if (/\s/.test(ch)) {
+      if (inToken) {
+        out.push(cur);
+        cur = "";
+        inToken = false;
+      }
+    } else {
+      cur += ch;
+      inToken = true;
+    }
+  }
+  if (inToken) out.push(cur);
   return out;
 }

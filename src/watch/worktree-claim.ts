@@ -264,8 +264,17 @@ export function acquireWorktreeClaim(
       if (createWorktreeClaimExclusive(shadowPath, mine)) {
         return { ok: true, claim: mine };
       }
-      // Lost an EEXIST race: another process created it between our read and our
-      // write. Re-read and re-evaluate rather than assuming we know its state.
+      // EEXIST: either another process just created a valid claim, or a corrupt/empty
+      // file is sitting on disk (power loss / truncated write). If it is still unparseable,
+      // replace it atomically and verify ownership instead of spinning forever on O_EXCL.
+      const p = worktreeOwnerPath(shadowPath);
+      if (existsSync(p) && readWorktreeClaim(shadowPath) === null) {
+        writeWorktreeClaim(shadowPath, mine);
+        const verify = readWorktreeClaim(shadowPath);
+        if (verify && verify.id === processId) {
+          return { ok: true, claim: mine };
+        }
+      }
       continue;
     }
 

@@ -59,6 +59,7 @@ import {
   startClaimHeartbeat,
   validateMarkerBucketName,
 } from "./stage-deploy";
+import { akkHasCommit, detectVcs, sameSha } from "./vcs";
 import {
   WORKTREE_CLAIM_TOUCH_MS,
   releaseWorktreeClaim,
@@ -283,10 +284,12 @@ export type TargetMarkerConfig = { bucket: string; prefix: string };
 /** Validated per-target marker bucket + key prefix (default `<repoDirName>/`), or null. */
 export function targetMarkerConfig(repoPath: string): TargetMarkerConfig | null {
   const cfg = loadRepoDeployConfig(repoPath);
-  if (!cfg.targetMarkerBucket) return null;
+  if (typeof cfg.targetMarkerBucket !== "string" || !cfg.targetMarkerBucket) return null;
   const bucket = validateMarkerBucketName(repoPath, "targetMarkerBucket", cfg.targetMarkerBucket);
   if (!bucket) return null;
-  let prefix = cfg.targetMarkerPrefix?.trim() || `${path.basename(repoPath)}/`;
+  let prefix =
+    (typeof cfg.targetMarkerPrefix === "string" ? cfg.targetMarkerPrefix.trim() : "") ||
+    `${path.basename(repoPath)}/`;
   if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(prefix) || prefix.split("/").includes("..")) {
     console.error(
       c.red(
@@ -333,10 +336,27 @@ export function parseEnvFile(text: string): Record<string, string> {
     const [, key, rest] = m;
     let value: string;
     if (rest.startsWith('"')) {
-      const inner = rest.slice(1);
-      const end = inner.search(/(?<!\\)"/);
-      const body = end >= 0 ? inner.slice(0, end) : inner;
-      value = body.replace(/\\(n|"|\\)/g, (_, ch: string) => (ch === "n" ? "\n" : ch));
+      let out = "";
+      for (let i = 1; i < rest.length; i++) {
+        const ch = rest[i];
+        if (ch === "\\") {
+          const next = rest[i + 1];
+          if (next === "n") {
+            out += "\n";
+            i++;
+          } else if (next === '"' || next === "\\") {
+            out += next;
+            i++;
+          } else {
+            out += ch;
+          }
+        } else if (ch === '"') {
+          break;
+        } else {
+          out += ch;
+        }
+      }
+      value = out;
     } else if (rest.startsWith("'")) {
       const end = rest.indexOf("'", 1);
       value = end > 0 ? rest.slice(1, end) : rest.slice(1);
@@ -372,11 +392,14 @@ function writeDeployLog(target: string, sha: string, text: string): string | nul
   return writeDeployLogFile(target, sha, text);
 }
 
-/** Remove every env-file value from text bound for the terminal. */
+/** Remove every env-file value from text bound for the terminal (longest first so substrings don't leak). */
 export function redactValues(text: string, env: Record<string, string>): string {
   let out = text;
-  for (const v of Object.values(env)) {
-    if (v.length >= 6) out = out.split(v).join("***");
+  const values = Object.values(env)
+    .filter((v) => v.length >= 6)
+    .sort((a, b) => b.length - a.length);
+  for (const v of values) {
+    out = out.split(v).join("***");
   }
   return out;
 }
@@ -454,6 +477,18 @@ export async function targetStatus(
     if (deployed) source = "local";
   }
   if (!deployed) return { ...interpretStaleness(null, { ok: true, out: "" }), source, claim };
+  if (sameSha(deployed, tip)) {
+    return { ...interpretStaleness(deployed, { ok: true, out: "" }), source, claim };
+  }
+  if (detectVcs(repoPath)?.kind === "akk") {
+    return {
+      deployedSha: deployed,
+      stale: true,
+      reason: `behind trunk (${deployed.slice(0, 7)} → ${tip.slice(0, 7)})`,
+      source,
+      claim,
+    };
+  }
 
   const args = ["diff", "--name-only", `${deployed}..${tip}`];
   if (target.paths?.length) args.push("--", ...target.paths);
@@ -526,17 +561,23 @@ async function ghRunLines(cwd: string, sha: string): Promise<string[] | null> {
 export async function ciVerdictForSha(
   repoPath: string,
   sha: string,
-  opts: { maxWaitSec?: number; pollSec?: number; onProgress?: (m: string) => void } = {},
+  opts: {
+    maxWaitSec?: number;
+    pollSec?: number;
+    onProgress?: (m: string) => void;
+    shouldAbort?: () => boolean;
+  } = {},
 ): Promise<CiVerdict> {
   const maxWait = opts.maxWaitSec ?? 600;
   const poll = opts.pollSec ?? 20;
   let waited = 0;
   for (;;) {
+    if (opts.shouldAbort?.()) return "none";
     const lines = await ghRunLines(repoPath, sha);
     if (!lines) return "none";
     const v = ciVerdictFromRuns(lines);
     if (v !== "pending") return v;
-    if (waited >= maxWait) return "none";
+    if (waited >= maxWait || opts.shouldAbort?.()) return "none";
     opts.onProgress?.(`CI for ${sha.slice(0, 7)} still running (${waited}s of ${maxWait}s)`);
     await new Promise((r) => setTimeout(r, poll * 1000));
     waited += poll;
@@ -576,7 +617,7 @@ export type GateDeps = {
     shadowPath: string,
     target: DeployTarget,
   ) => Promise<{ ok: boolean; summary: string } | null>;
-  ci: (sha: string) => Promise<CiVerdict>;
+  ci: (sha: string, shouldAbort?: () => boolean) => Promise<CiVerdict>;
 };
 
 /**
@@ -601,7 +642,7 @@ export function defaultGateDeps(repoPath: string, onProgress?: (m: string) => vo
           .join("; "),
       };
     },
-    ci: (sha) => ciVerdictForSha(repoPath, sha, { onProgress }),
+    ci: (sha, shouldAbort) => ciVerdictForSha(repoPath, sha, { onProgress, shouldAbort }),
   };
 }
 
@@ -616,6 +657,9 @@ async function runShell(
   shouldAbort?: () => boolean,
   timeoutMs = TARGET_DEPLOY_TIMEOUT_MS,
 ): Promise<{ ok: boolean; output: string; aborted?: boolean }> {
+  if (shouldAbort?.()) {
+    return { ok: false, output: "aborted — deploy claim lost before start", aborted: true };
+  }
   const proc = Bun.spawn(["bash", "-c", cmd], {
     cwd,
     stdout: "pipe",
@@ -710,6 +754,7 @@ export async function runTargetDeploy(
   target: DeployTarget,
   opts: {
     processId?: string;
+    force?: boolean;
     forceGate?: boolean;
     gate: GateDeps;
     onProgress?: (msg: string) => void;
@@ -726,22 +771,31 @@ export async function runTargetDeploy(
     };
   }
 
+  const isAkk = detectVcs(repoPath)?.kind === "akk";
+  const force = opts.force === true;
   let onRemote = false;
-  try {
-    const anc = Bun.spawn(["git", "merge-base", "--is-ancestor", sha, `${remote}/${mainBranch}`], {
-      cwd: repoPath,
-      stdout: "pipe",
-      stderr: "pipe",
-      timeout: GIT_TIMEOUT_MS,
-    });
-    const [_out, _err, code] = await Promise.all([
-      new Response(anc.stdout).text(),
-      new Response(anc.stderr).text(),
-      anc.exited,
-    ]);
-    onRemote = code === 0;
-  } catch {
-    onRemote = false;
+  if (isAkk) {
+    onRemote = await akkHasCommit(repoPath, sha);
+  } else {
+    try {
+      const anc = Bun.spawn(
+        ["git", "merge-base", "--is-ancestor", sha, `${remote}/${mainBranch}`],
+        {
+          cwd: repoPath,
+          stdout: "pipe",
+          stderr: "pipe",
+          timeout: GIT_TIMEOUT_MS,
+        },
+      );
+      const [_out, _err, code] = await Promise.all([
+        new Response(anc.stdout).text(),
+        new Response(anc.stderr).text(),
+        anc.exited,
+      ]);
+      onRemote = code === 0;
+    } catch {
+      onRemote = false;
+    }
   }
 
   const envRes = readTargetEnv(repoPath, target);
@@ -752,12 +806,13 @@ export async function runTargetDeploy(
   const keyPrefix = marker ? targetKeyPrefix(marker.prefix, target.name) : null;
   let claim: DeployClaim | null = null;
   let claimLost = false;
-  let stopHeartbeat = () => {};
+  let stopHeartbeat: () => Promise<void> = async () => {};
   let shadowPath: string | null = null;
   let touch: ReturnType<typeof setInterval> | null = null;
 
   if (marker && keyPrefix) {
     const acq = await acquireDeployClaim(marker.bucket, sha, processId, {
+      force,
       prefix: keyPrefix,
       onProgress: note,
     });
@@ -784,7 +839,11 @@ export async function runTargetDeploy(
       claim,
       () => {
         claimLost = true;
-        note(`${target.name}: lost deploy claim — aborting`);
+        note(
+          force
+            ? `${target.name}: lost deploy claim — continuing (forced)`
+            : `${target.name}: lost deploy claim — aborting`,
+        );
       },
       {
         heartbeat: (b, cl) => heartbeatDeployClaim(b, cl, keyPrefix),
@@ -830,11 +889,15 @@ export async function runTargetDeploy(
     note(`${target.name}: running checks…`);
     const checks = await opts.gate.runChecks(shadow.shadowPath, target);
     note(`${target.name}: checking CI for ${short}…`);
-    const ci = await opts.gate.ci(sha);
+    const ci = await opts.gate.ci(sha, () => claimLost && !force);
     const plan = planDeploy({ checks, ci, onRemote, forceGate: opts.forceGate === true });
     for (const w of plan.warnings) note(`${target.name}: ⚠ ${w}`);
     if (!plan.allow) {
       return { action: "blocked", message: `gate refused: ${plan.reasons.join("; ")}`, sha };
+    }
+
+    if (claimLost && !force) {
+      return { action: "deferred", message: `${target.name}: aborted — deploy claim stolen`, sha };
     }
 
     const cwd = target.dir ? path.join(shadow.shadowPath, target.dir) : shadow.shadowPath;
@@ -845,7 +908,12 @@ export async function runTargetDeploy(
       CHONG_REPO_ROOT: shadow.shadowPath,
     };
     note(`${target.name}: deploying ${short}…`);
-    const run = await runShell(cwd, effectiveTargetCmd(repoPath, target), env, () => claimLost);
+    const run = await runShell(
+      cwd,
+      effectiveTargetCmd(repoPath, target),
+      env,
+      () => claimLost && !force,
+    );
     if (run.aborted) {
       return { action: "deferred", message: `${target.name}: aborted — deploy claim stolen`, sha };
     }
@@ -895,7 +963,7 @@ export async function runTargetDeploy(
     unregisterShutdown();
     if (touch) clearInterval(touch);
     if (shadowPath) releaseWorktreeClaim(shadowPath, processId);
-    stopHeartbeat();
+    await stopHeartbeat();
     if (marker && keyPrefix && claim) await releaseDeployClaim(marker.bucket, claim, keyPrefix);
   }
 }

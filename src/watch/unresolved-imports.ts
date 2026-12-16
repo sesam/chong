@@ -172,8 +172,15 @@ export function blankComments(src: string): string {
     }
 
     // Inside a string/template: honour escapes, exit on the matching quote.
+    // JS single/double-quoted strings cannot span a raw newline — bail back to code so
+    // an apostrophe in prose/HTML can never invert state across the rest of the file.
     if (c === "\\") {
       i += 2;
+      continue;
+    }
+    if ((state === "single" || state === "double") && c === "\n") {
+      state = "code";
+      i += 1;
       continue;
     }
     if (
@@ -207,11 +214,87 @@ const STATIC_RE =
   /\b(?:import|export)\s+(?:[^'"`;]*?\sfrom\s*)??["']([^"'`]+)["']|\bimport\s*["']([^"'`]+)["']/g;
 const DYNAMIC_RE = /\bimport\s*\(\s*(?:\/\*[^*]*\*\/\s*)?["']([^"'`]+)["']\s*\)/g;
 
+/**
+ * For `.vue` SFCs, blank everything outside `<script ...>...</script>` blocks while preserving
+ * newlines so 1-indexed line numbers match the original file and `<template>` prose/comments
+ * never produce false-positive import findings.
+ */
+function vueScriptsOnly(src: string): string {
+  const out = new Array<string>(src.length);
+  for (let i = 0; i < src.length; i++) out[i] = src[i] === "\n" ? "\n" : " ";
+  const re = /<script\b[^>]*>([\s\S]*?)<\/script>/gi;
+  let m: RegExpExecArray | null = re.exec(src);
+  while (m !== null) {
+    const openEnd = m.index + m[0].indexOf(">") + 1;
+    const body = m[1];
+    for (let j = 0; j < body.length; j++) out[openEnd + j] = body[j];
+    m = re.exec(src);
+  }
+  return out.join("");
+}
+
+/** Return sorted `[start, end)` offsets of string/template literal interiors in comment-blanked JS. */
+function stringLiteralRanges(code: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  let state: "code" | "single" | "double" | "template" = "code";
+  let start = 0;
+  for (let i = 0; i < code.length; i++) {
+    const c = code[i];
+    if (state === "code") {
+      if (c === "'") {
+        state = "single";
+        start = i;
+      } else if (c === '"') {
+        state = "double";
+        start = i;
+      } else if (c === "`") {
+        state = "template";
+        start = i;
+      }
+      continue;
+    }
+    if (c === "\\") {
+      i++;
+      continue;
+    }
+    if ((state === "single" || state === "double") && c === "\n") {
+      ranges.push([start, i]);
+      state = "code";
+      continue;
+    }
+    if (
+      (state === "single" && c === "'") ||
+      (state === "double" && c === '"') ||
+      (state === "template" && c === "`")
+    ) {
+      ranges.push([start, i + 1]);
+      state = "code";
+    }
+  }
+  if (state !== "code") ranges.push([start, code.length]);
+  return ranges;
+}
+
 /** Extract every statically-knowable import specifier, with 1-indexed line numbers. */
 export function collectSpecifiers(
   src: string,
+  file?: string,
 ): Array<{ specifier: string; line: number; kind: "static" | "dynamic" }> {
-  const code = blankComments(src);
+  const effective = file?.endsWith(".vue") ? vueScriptsOnly(src) : src;
+  const code = blankComments(effective);
+  const strRanges = stringLiteralRanges(code);
+  const insideString = (offset: number): boolean => {
+    let lo = 0;
+    let hi = strRanges.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const [s, e] = strRanges[mid];
+      if (offset < s) hi = mid - 1;
+      else if (offset >= e) lo = mid + 1;
+      else return true;
+    }
+    return false;
+  };
   const found: Array<{ specifier: string; line: number; kind: "static" | "dynamic" }> = [];
 
   // Precompute line starts once — cheaper than counting newlines per match.
@@ -235,7 +318,7 @@ export function collectSpecifiers(
     let m: RegExpExecArray | null = re.exec(code);
     while (m !== null) {
       const spec = m[1] ?? m[2];
-      if (spec) {
+      if (spec && !insideString(m.index)) {
         found.push({
           specifier: spec,
           line: lineOf(m.index),
@@ -423,7 +506,7 @@ export function scanUnresolvedImports(
     }
     if (!src.includes("import") && !src.includes("export")) continue;
 
-    for (const { specifier, line, kind } of collectSpecifiers(src)) {
+    for (const { specifier, line, kind } of collectSpecifiers(src, file)) {
       if (!isCheckable(specifier, aliases)) continue;
       specifiersChecked += 1;
       const candidates = candidatePaths(specifier, file, aliases);

@@ -19,7 +19,7 @@
  */
 import { hostname, userInfo } from "node:os";
 import { HEX_SHA_RE } from "./runtime";
-import { s3DeleteObject, s3ReadText, s3WriteText } from "./s3";
+import { s3DeleteObject, s3ReadText, s3ReadTextDetailed, s3WriteText } from "./s3";
 import { sanitizeDisplayText } from "./sanitize-display";
 
 export const DEPLOY_CLAIM_KEY = "deploy-claim.json";
@@ -199,18 +199,33 @@ async function readDeployClaimRetrying(
 }
 
 /**
- * Rewrite `at` for a claim we still own. Returns false if someone else took it.
+ * Rewrite `at` for a claim we still own.
+ * Returns `false` only when S3 confirms the claim is gone or owned by someone else;
+ * throws on transient S3 read/write errors so the heartbeat caller's retry budget
+ * (`HEARTBEAT_FAILURE_LIMIT`) is actually honored instead of aborting on a single blip.
  */
 export async function heartbeatDeployClaim(
   bucket: string,
   ours: DeployClaim,
   prefix = "",
+  timeoutMs?: number,
 ): Promise<boolean> {
-  const current = await readDeployClaim(bucket, prefix);
+  const read = await s3ReadTextDetailed(bucket, `${prefix}${DEPLOY_CLAIM_KEY}`, timeoutMs);
+  if (!read.ok) {
+    throw new Error(`claim read failed: ${read.error}`);
+  }
+  const current = read.text === null ? null : parseDeployClaim(read.text);
   if (!current || current.id !== ours.id) return false;
   const next: DeployClaim = { ...ours, at: new Date().toISOString() };
-  const err = await writeDeployClaim(bucket, next, prefix);
-  if (err) return false;
+  const err = await s3WriteText(
+    bucket,
+    `${prefix}${DEPLOY_CLAIM_KEY}`,
+    formatDeployClaim(next),
+    timeoutMs,
+  );
+  if (err) {
+    throw new Error(`claim write failed: ${err}`);
+  }
   ours.at = next.at;
   return true;
 }
@@ -285,12 +300,12 @@ export async function acquireDeployClaim(
       return { ok: true, claim: forced, forced: true };
     }
 
+    let cleanupNote = "wrote claim release unconfirmed";
     if (gotAfterForce === null) {
       // We know the PUT above succeeded; the verifying read still can't see it even
-      // after retrying. Don't abandon a live claim in the bucket — release the one we
-      // just wrote so the next watch to look doesn't see a foreign claim with nobody
-      // around to clear it.
-      await releaseDeployClaim(bucket, forced, prefix);
+      // after retrying. Best-effort delete our write; only report released if delete succeeds.
+      const delErr = await deleteS3Object(bucket, `${prefix}${DEPLOY_CLAIM_KEY}`);
+      cleanupNote = delErr ? `cleanup delete failed (${delErr})` : "wrote claim released";
     }
 
     return {
@@ -300,7 +315,7 @@ export async function acquireDeployClaim(
       got: gotAfterForce,
       error: gotAfterForce
         ? `claim read-back mismatch (got ${formatClaimHolder(gotAfterForce)})`
-        : "claim read-back empty after write, even after retrying — wrote claim released",
+        : `claim read-back empty after write, even after retrying — ${cleanupNote}`,
     };
   }
 
@@ -308,11 +323,12 @@ export async function acquireDeployClaim(
     return { ok: false, reason: "held", claim: got };
   }
 
+  let cleanupNote = "wrote claim release unconfirmed";
   if (got === null) {
     // Same reasoning as the force branch above: our own write succeeded, the read-back
-    // just can't confirm it, so don't leave that claim behind for someone else to trip
-    // over as a phantom "held by <us>".
-    await releaseDeployClaim(bucket, claim, prefix);
+    // just can't confirm it, so delete the key rather than leaving a phantom claim behind.
+    const delErr = await deleteS3Object(bucket, `${prefix}${DEPLOY_CLAIM_KEY}`);
+    cleanupNote = delErr ? `cleanup delete failed (${delErr})` : "wrote claim released";
   }
 
   return {
@@ -322,7 +338,7 @@ export async function acquireDeployClaim(
     got,
     error: got
       ? `claim read-back mismatch (got ${formatClaimHolder(got)})`
-      : "claim read-back empty after write, even after retrying — wrote claim released",
+      : `claim read-back empty after write, even after retrying — ${cleanupNote}`,
   };
 }
 

@@ -268,7 +268,8 @@ export async function computePipeline(
         const to = toLane.name;
 
         const useRawShas =
-          (cfg.autoDeployStage && (from === "stage" || to === "stage")) ||
+          ((cfg.autoDeployStage || Boolean(cfg.stageDeployedSha)) &&
+            (from === "stage" || to === "stage")) ||
           (Boolean(cfg.prodDeployedSha) && (from === "prod" || to === "prod"));
 
         const [{ ahead, behind }, ff] = useRawShas
@@ -353,11 +354,15 @@ export async function promote(
     return "stage deploy is local — use confirm to run deploy (no git push)";
   }
 
+  if (detectVcs(pipeline.repoPath)?.kind === "akk") {
+    return "remote git promote is not supported on akk repos (use local deploy instead)";
+  }
+
   if (opts.autoDeployStage && gap.to === "prod") {
-    // Push the virtual stage tip (last deployed) to prod — same SHA pushFastForward uses.
-    const stageLane = pipeline.lanes.find((l) => l.name === "stage");
-    const sha = stageLane?.tip;
-    if (!sha) return "no stage tip to promote to prod";
+    // Push the upstream lane tip (`gap.from`, typically `stage`, or `main` on `--branches main,prod`).
+    const fromLane = pipeline.lanes.find((l) => l.name === gap.from);
+    const sha = fromLane?.tip;
+    if (!sha) return `no ${gap.from} tip to promote to prod`;
     if (!gap.ff && !allowMerge) {
       return `${gap.from} → ${gap.to} is not a fast-forward (${gap.to} has ${gap.behind} commit(s) ${gap.from} lacks) — reconcile first, or confirm a merge`;
     }

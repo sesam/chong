@@ -239,7 +239,7 @@ export function addedLineLooksLikeI18nCode(line: string): boolean {
 
 /** Fetch a commit's `-U0` unified diff once so `checkI18n` and `scanCommitForUntranslated` can share it. */
 export async function commitDiffU0(repoPath: string, sha: string): Promise<string | null> {
-  const r = await git(["show", "--format=", "-U0", sha], repoPath);
+  const r = await git(["-c", "core.quotePath=false", "show", "--format=", "-U0", sha], repoPath);
   return r.ok ? r.out : null;
 }
 
@@ -312,8 +312,8 @@ export async function scanRepoForUntranslated(
   includeExcluded = false,
 ): Promise<FileFindings[]> {
   let files: string[];
-  if (!existsSync(path.join(repoPath, ".git")) && existsSync(path.join(repoPath, ".akk"))) {
-    const { listTrackedFiles } = await import("./vcs");
+  const { detectVcs, listTrackedFiles } = await import("./vcs");
+  if (detectVcs(repoPath)?.kind === "akk") {
     files = (await listTrackedFiles(repoPath, pathspec)).filter(
       (f) => isScannable(f) && (includeExcluded || !isExcludedPath(f)),
     );
@@ -517,8 +517,8 @@ export async function ensureShadow(
 ): Promise<ShadowInfo> {
   const role = opts.role ?? "main";
   const shadowPath = shadowPathFor(repoPath, role);
-  if (!existsSync(path.join(repoPath, ".git")) && existsSync(path.join(repoPath, ".akk"))) {
-    const { ensureAkkShadow } = await import("./vcs");
+  const { detectVcs, ensureAkkShadow } = await import("./vcs");
+  if (detectVcs(repoPath)?.kind === "akk") {
     return ensureAkkShadow(repoPath, shadowPath, ref, opts);
   }
   mkdirSync(path.dirname(shadowPath), { recursive: true });
@@ -623,7 +623,7 @@ export async function ensureShadow(
   } catch {
     /* nothing there yet */
   }
-  symlinkSync(nmSource, nmLink);
+  if (existsSync(nmSource)) symlinkSync(nmSource, nmLink);
 
   // Profile-declared extras (a Python repo's .venv): same idea as node_modules.
   for (const rel of detectRepoProfile(repoPath).shadowLinks) {
@@ -1057,10 +1057,10 @@ export async function runLintFix(
   branch: string,
   from: string,
   to: string,
+  files?: string[],
 ): Promise<FixResult & { errors?: LintError[] }> {
-  const fromRef = `${remote}/${to}`;
-  const toRef = `${remote}/${from}`;
-  const scope = await lintableChangedFiles(git, shadowPath, fromRef, toRef);
+  const scope =
+    files ?? (await lintableChangedFiles(git, shadowPath, `${remote}/${to}`, `${remote}/${from}`));
   if (scope.length === 0) return { committed: false, pushed: false, leftovers: [], error: null };
 
   await runLint(shadowPath, scope, true);
@@ -1165,6 +1165,7 @@ export async function tryAgentLintFix(
   // next `ensureShadow()` reset discards it instead of it landing on `branch`.
   const unexpectedNew = await unexpectedUntracked(shadowPath, files);
   if (unexpectedNew.length > 0) {
+    await resetShadowDirty(shadowPath);
     return {
       fixed: false,
       message: `lint agent left untracked file(s) outside the fix scope — not committing (${unexpectedNew
@@ -1175,17 +1176,21 @@ export async function tryAgentLintFix(
 
   const toCommit = files.filter((f) => changedAfterAgent.includes(f));
   if (toCommit.length === 0) {
+    await resetShadowDirty(shadowPath);
     return { fixed: false, message: "lint agent: nothing in scope to commit" };
   }
 
   await git(["add", "--", ...toCommit], shadowPath);
   const commitR = await git(["commit", "-m", "FIX: lint (agent)", "--no-verify"], shadowPath);
   if (!commitR.ok) {
+    await git(["reset", "-q"], shadowPath);
+    await resetShadowDirty(shadowPath);
     return { fixed: false, message: `lint agent commit failed (${commitR.err})` };
   }
 
   const pushR = await git(["push", remote, `HEAD:refs/heads/${branch}`], shadowPath);
   if (!pushR.ok) {
+    await git(["reset", "--hard", `${remote}/${branch}`], shadowPath);
     return { fixed: false, message: `lint agent committed but push failed (${pushR.err})` };
   }
 
@@ -1319,14 +1324,17 @@ export async function runFormatFix(
   if (files.length === 0) return { committed: false, pushed: false, leftovers: [], error: null };
 
   if (!formatCmd.trim()) return { committed: false, pushed: false, leftovers: [], error: null };
+  // Snapshot any pre-existing dirty files (e.g. unfixed i18n leftovers) so runFormatFix
+  // never sweeps rejected edits from an earlier step into `FIX: code formatting`.
+  const dirtyBefore = new Set(await statusPaths(shadowPath));
   await sh(splitArgv(formatCmd), shadowPath);
   // Ignore exit code — formatters exit 1 when they modify files
 
   const modified = await statusPaths(shadowPath);
   if (modified.length === 0) return { committed: false, pushed: false, leftovers: [], error: null };
 
-  const toCommit = files.filter((f) => modified.includes(f));
-  const toRevert = modified.filter((f) => !files.includes(f));
+  const toCommit = files.filter((f) => modified.includes(f) && !dirtyBefore.has(f));
+  const toRevert = modified.filter((f) => !toCommit.includes(f));
 
   // Revert formatting changes on files not part of this commit
   if (toRevert.length > 0) {
@@ -1562,6 +1570,7 @@ export async function tryAgentI18nFix(
     (f) => f.endsWith(".po") || f.endsWith(".pot"),
   );
   if (unexpectedNew.length > 0) {
+    await resetShadowDirty(shadowPath);
     return {
       fixed: false,
       paused: false,
@@ -1574,11 +1583,14 @@ export async function tryAgentI18nFix(
   await git(["add", "--", ...changed], shadowPath);
   const commitR = await git(["commit", "-m", "FIX: i18n (agent)", "--no-verify"], shadowPath);
   if (!commitR.ok) {
+    await git(["reset", "-q"], shadowPath);
+    await resetShadowDirty(shadowPath);
     return pause(`i18n agent commit failed — pausing 2h (${commitR.err})`);
   }
 
   const pushR = await git(["push", remote, `HEAD:refs/heads/${branch}`], shadowPath);
   if (!pushR.ok) {
+    await git(["reset", "--hard", `${remote}/${branch}`], shadowPath);
     return {
       fixed: false,
       paused: false,
@@ -1669,7 +1681,7 @@ async function runGenericMaintenance(
         "Reproduce:",
         cmds.test,
         "",
-        test.out.split("\n").slice(-30).join("\n"),
+        `${test.out}\n${test.err}`.trim().split("\n").slice(-30).join("\n"),
       ].join("\n"),
     });
   }
@@ -1788,6 +1800,8 @@ export async function runMaintenance(
       // noise from a prior step), so refuse rather than sweep it into this commit.
       const unexpectedNew = await unexpectedUntracked(shadowPath, []);
       if (unexpectedNew.length > 0) {
+        // Reset dirty manifest/lockfile edits so step 1b doesn't push pnpm-lock.yaml alone.
+        await resetShadowDirty(shadowPath);
         step(
           `⚠ deps: unexpected untracked file(s) — not committing (${unexpectedNew
             .slice(0, 3)
@@ -1796,6 +1810,7 @@ export async function runMaintenance(
       } else {
         const commitErr = await commitInShadow(shadowPath, dirty, "CLEAN: bump minor deps");
         const pr = commitErr ? null : await push();
+        if (pr && !pr.ok) await git(["reset", "--hard", `${remote}/${branch}`], shadowPath);
         step(
           !pr
             ? `⚠ deps: commit failed (${commitErr})`

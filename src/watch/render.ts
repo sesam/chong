@@ -46,6 +46,8 @@ export type UIState = {
    * When set, another watch owns the shared main-shadow worktree — show [o] override.
    */
   worktreeOverride?: string | null;
+  /** True when multi-target deploys are configured so the footer advertises `[s] targets`. */
+  hasDeployTargets?: boolean;
   /** `[s]` picker for multi-target repos (see deploy-targets.ts). */
   targetPicker?: {
     loading: boolean;
@@ -188,6 +190,13 @@ function gapRows(
           `▸ ship ${gap.ahead} commit(s) to PRODUCTION?  [r] remote (GHA)  [l] local  [f] force local  [n] no`,
         ),
       );
+    } else if (prodLocalOption && !gap.ff) {
+      // Diverged prod with local deploy enabled: [r] merges remotely via GitHub, [f] force-uploads locally.
+      body = c.bold(
+        c.red(
+          `⚠ NOT a fast-forward — ${gap.to} has ${gap.behind} commit(s) ${gap.from} lacks.  [r] merge (GHA)  [f] force local  [n] cancel`,
+        ),
+      );
     } else {
       body = gap.ff
         ? c.bold(
@@ -223,15 +232,19 @@ function gapRows(
 }
 
 function renderModal(title: string, body: string[], W: number): string {
-  const inner = Math.min(W - 4, 72);
+  const inner = Math.max(10, Math.min(W - 4, 72));
   const hbar = "─".repeat(inner - 2);
-  const pad = (s: string) => `  │  ${s.slice(0, inner - 6).padEnd(inner - 6)}  │`;
+  const contentW = Math.max(1, inner - 6);
+  const pad = (s: string, style?: (t: string) => string) => {
+    const plain = s.slice(0, contentW).padEnd(contentW);
+    return `  │  ${style ? style(plain) : plain}  │`;
+  };
   const lines = [
     `  ┌─ ${title} ${"─".repeat(Math.max(0, inner - 4 - title.length))}┐`,
     pad(""),
-    ...body.map(pad),
+    ...body.map((b) => pad(b)),
     pad(""),
-    pad(c.dim("press any key to dismiss")),
+    pad("press any key to dismiss", c.dim),
     `  └${hbar}┘`,
     "",
   ];
@@ -297,7 +310,7 @@ export function render(p: Pipeline, ui: UIState): string {
   out.push("");
 
   // ── incoming (local branch + remote head lane, merged by time)
-  const headLane = p.lanes[0].name;
+  const headLane = p.lanes[0]?.name ?? "main";
   out.push(rule(`INCOMING · ${p.localBranch} · ${p.remote}/${headLane}`));
   type Tagged = { cm: (typeof p.incoming)[0]; src: "local" | "remote" };
   const localSet = new Set(p.localCommits.map((c) => c.sha));
@@ -408,12 +421,14 @@ export function render(p: Pipeline, ui: UIState): string {
   // ── status line + footer
   if (ui.status) out.push(`  ${ui.status}`);
   out.push(rule());
-  const promoteKeys = p.gaps
-    .map((g, i) => {
-      const label = localStage && g.to === "stage" ? "app-ci" : g.to;
-      return `[${keys[i]}] →${label}`;
-    })
-    .join("  ");
+  const promoteParts = p.gaps.map((g, i) => {
+    const label = localStage && g.to === "stage" ? "app-ci" : g.to;
+    return `[${keys[i]}] →${label}`;
+  });
+  if (ui.hasDeployTargets && !promoteParts.some((k) => k.startsWith("[s]"))) {
+    promoteParts.unshift("[s] targets");
+  }
+  const promoteKeys = promoteParts.join("  ");
   out.push(
     c.dim(
       `  ${promoteKeys}   [↑/↓] select  [space] details  [m] maintain  [f] fetch  [r] CI  [q] quit` +

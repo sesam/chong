@@ -23,7 +23,15 @@
  * that lacks the packages a new commit added.
  */
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import { readStreamCapped } from "./runtime";
 
@@ -63,7 +71,9 @@ export function npmTreeMatchesLock(dir: string): boolean {
   const installed = readLockPackages(path.join(dir, "node_modules", ".package-lock.json"));
   if (!lock || !installed) return false;
   for (const [key, pkg] of Object.entries(lock)) {
-    if (!key || pkg.optional || pkg.link) continue;
+    // Skip root (""), npm workspace source entries (e.g. "packages/api" — not under node_modules/),
+    // optional platform binaries, and symlinks.
+    if (!key || !key.startsWith("node_modules/") || pkg.optional || pkg.link) continue;
     const have = installed[key];
     if (!have || (pkg.version && have.version !== pkg.version)) return false;
   }
@@ -159,6 +169,23 @@ function unlinkIfSymlink(dirPath: string): void {
   }
 }
 
+function ensureShadowDepSymlink(repoPath: string, shadowPath: string, name: string): void {
+  const src = path.join(repoPath, name);
+  const dst = path.join(shadowPath, name);
+  if (!existsSync(src)) return;
+  try {
+    lstatSync(dst);
+    return; // already linked or shadow-local dir exists
+  } catch {
+    /* missing — create symlink */
+  }
+  try {
+    symlinkSync(src, dst);
+  } catch {
+    /* best effort */
+  }
+}
+
 export async function ensureShadowDepsSynced(
   repoPath: string,
   shadowPath: string,
@@ -174,163 +201,208 @@ export async function ensureShadowDepsSynced(
   const run = opts.installer ?? defaultInstaller;
   const hasBin = opts.hasBin ?? ((b: string) => Boolean(Bun.which(b)));
 
+  const results: DepsSyncResult[] = [];
+
   // ── Node / pnpm
   const shadowPnpmHash = hashFileSync(path.join(shadowPath, "pnpm-lock.yaml"));
   if (shadowPnpmHash) {
     if (!hasBin("pnpm")) {
-      return { action: "skipped", tool: "pnpm", message: "pnpm not on PATH" };
-    }
-    return withRepoLock(repoPath, async () => {
-      const repoPnpmHash = hashFileSync(path.join(repoPath, "pnpm-lock.yaml"));
-      const state = readDepsSyncState(repoPath);
-      const repoHasNm = existsSync(path.join(repoPath, "node_modules"));
+      results.push({ action: "skipped", tool: "pnpm", message: "pnpm not on PATH" });
+    } else {
+      const res = await withRepoLock(repoPath, async (): Promise<DepsSyncResult> => {
+        const repoPnpmHash = hashFileSync(path.join(repoPath, "pnpm-lock.yaml"));
+        const state = readDepsSyncState(repoPath);
+        const repoHasNm = existsSync(path.join(repoPath, "node_modules"));
 
-      if (repoPnpmHash === shadowPnpmHash) {
-        if (repoHasNm && state.pnpmLockHash === shadowPnpmHash) {
-          return { action: "noop", tool: "pnpm", message: "node_modules matches pnpm-lock.yaml" };
+        if (repoPnpmHash === shadowPnpmHash) {
+          if (repoHasNm && state.pnpmLockHash === shadowPnpmHash) {
+            ensureShadowDepSymlink(repoPath, shadowPath, "node_modules");
+            return {
+              action: "noop",
+              tool: "pnpm",
+              message: "node_modules matches pnpm-lock.yaml",
+            };
+          }
+          opts.onProgress?.(
+            "deps sync: pnpm-lock.yaml changed — running pnpm install --frozen-lockfile…",
+          );
+          const r = await run(["pnpm", "install", "--frozen-lockfile"], repoPath);
+          if (!r.ok) {
+            return { action: "error", tool: "pnpm", message: `pnpm install failed: ${r.err}` };
+          }
+          writeDepsSyncState(repoPath, { ...state, pnpmLockHash: shadowPnpmHash });
+          ensureShadowDepSymlink(repoPath, shadowPath, "node_modules");
+          return {
+            action: "synced-repo",
+            tool: "pnpm",
+            message: "synced node_modules with pnpm-lock.yaml",
+          };
+        }
+
+        if (!opts.allowShadowInstall) {
+          return {
+            action: "skipped",
+            tool: "pnpm",
+            message: "shadow pnpm-lock.yaml differs from source checkout — skipped repo install",
+          };
         }
         opts.onProgress?.(
-          "deps sync: pnpm-lock.yaml changed — running pnpm install --frozen-lockfile…",
+          "deps sync: shadow lockfile differs from checkout — installing into deploy shadow…",
         );
-        const r = await run(["pnpm", "install", "--frozen-lockfile"], repoPath);
+        unlinkIfSymlink(path.join(shadowPath, "node_modules"));
+        const r = await run(["pnpm", "install", "--frozen-lockfile"], shadowPath);
         if (!r.ok) {
-          return { action: "error", tool: "pnpm", message: `pnpm install failed: ${r.err}` };
+          return {
+            action: "error",
+            tool: "pnpm",
+            message: `shadow pnpm install failed: ${r.err}`,
+          };
         }
-        writeDepsSyncState(repoPath, { ...state, pnpmLockHash: shadowPnpmHash });
         return {
-          action: "synced-repo",
+          action: "synced-shadow",
           tool: "pnpm",
-          message: "synced node_modules with pnpm-lock.yaml",
+          message: "installed exact shadow node_modules",
         };
-      }
-
-      if (!opts.allowShadowInstall) {
-        return {
-          action: "skipped",
-          tool: "pnpm",
-          message: "shadow pnpm-lock.yaml differs from source checkout — skipped repo install",
-        };
-      }
-      // Deploy shadow has a different lockfile than source checkout: detach symlink so we
-      // never mutate the source repo's node_modules, and install cleanly inside the shadow.
-      opts.onProgress?.(
-        "deps sync: shadow lockfile differs from checkout — installing into deploy shadow…",
-      );
-      unlinkIfSymlink(path.join(shadowPath, "node_modules"));
-      const r = await run(["pnpm", "install", "--frozen-lockfile"], shadowPath);
-      if (!r.ok) {
-        return { action: "error", tool: "pnpm", message: `shadow pnpm install failed: ${r.err}` };
-      }
-      return {
-        action: "synced-shadow",
-        tool: "pnpm",
-        message: "installed exact shadow node_modules",
-      };
-    });
+      });
+      if (res.action === "error") return res;
+      results.push(res);
+    }
   }
 
   // ── Python / uv
   const shadowUvHash = hashFileSync(path.join(shadowPath, "uv.lock"));
   if (shadowUvHash) {
     if (!hasBin("uv")) {
-      return { action: "skipped", tool: "uv", message: "uv not on PATH" };
-    }
-    return withRepoLock(repoPath, async () => {
-      const repoUvHash = hashFileSync(path.join(repoPath, "uv.lock"));
-      const state = readDepsSyncState(repoPath);
-      const repoHasVenv = existsSync(path.join(repoPath, ".venv"));
+      results.push({ action: "skipped", tool: "uv", message: "uv not on PATH" });
+    } else {
+      const res = await withRepoLock(repoPath, async (): Promise<DepsSyncResult> => {
+        const repoUvHash = hashFileSync(path.join(repoPath, "uv.lock"));
+        const state = readDepsSyncState(repoPath);
+        const repoHasVenv = existsSync(path.join(repoPath, ".venv"));
 
-      if (repoUvHash === shadowUvHash) {
-        if (repoHasVenv && state.uvLockHash === shadowUvHash) {
-          return { action: "noop", tool: "uv", message: ".venv matches uv.lock" };
+        if (repoUvHash === shadowUvHash) {
+          if (repoHasVenv && state.uvLockHash === shadowUvHash) {
+            ensureShadowDepSymlink(repoPath, shadowPath, ".venv");
+            return { action: "noop", tool: "uv", message: ".venv matches uv.lock" };
+          }
+          opts.onProgress?.("deps sync: uv.lock changed — running uv sync --frozen…");
+          const r = await run(["uv", "sync", "--frozen"], repoPath);
+          if (!r.ok) {
+            return { action: "error", tool: "uv", message: `uv sync failed: ${r.err}` };
+          }
+          writeDepsSyncState(repoPath, { ...state, uvLockHash: shadowUvHash });
+          ensureShadowDepSymlink(repoPath, shadowPath, ".venv");
+          return { action: "synced-repo", tool: "uv", message: "synced .venv with uv.lock" };
         }
-        opts.onProgress?.("deps sync: uv.lock changed — running uv sync --frozen…");
-        const r = await run(["uv", "sync", "--frozen"], repoPath);
+
+        if (!opts.allowShadowInstall) {
+          return {
+            action: "skipped",
+            tool: "uv",
+            message: "shadow uv.lock differs from source checkout — skipped repo sync",
+          };
+        }
+        opts.onProgress?.("deps sync: shadow uv.lock differs — syncing inside deploy shadow…");
+        unlinkIfSymlink(path.join(shadowPath, ".venv"));
+        const r = await run(["uv", "sync", "--frozen"], shadowPath);
         if (!r.ok) {
-          return { action: "error", tool: "uv", message: `uv sync failed: ${r.err}` };
+          return { action: "error", tool: "uv", message: `shadow uv sync failed: ${r.err}` };
         }
-        writeDepsSyncState(repoPath, { ...state, uvLockHash: shadowUvHash });
-        return { action: "synced-repo", tool: "uv", message: "synced .venv with uv.lock" };
-      }
-
-      if (!opts.allowShadowInstall) {
-        return {
-          action: "skipped",
-          tool: "uv",
-          message: "shadow uv.lock differs from source checkout — skipped repo sync",
-        };
-      }
-      opts.onProgress?.("deps sync: shadow uv.lock differs — syncing inside deploy shadow…");
-      unlinkIfSymlink(path.join(shadowPath, ".venv"));
-      const r = await run(["uv", "sync", "--frozen"], shadowPath);
-      if (!r.ok) {
-        return { action: "error", tool: "uv", message: `shadow uv sync failed: ${r.err}` };
-      }
-      return { action: "synced-shadow", tool: "uv", message: "installed exact shadow .venv" };
-    });
+        return { action: "synced-shadow", tool: "uv", message: "installed exact shadow .venv" };
+      });
+      if (res.action === "error") return res;
+      results.push(res);
+    }
   }
 
-  // ── Node / npm
-  const shadowNpmHash = hashFileSync(path.join(shadowPath, "package-lock.json"));
+  // ── Node / npm (only when pnpm-lock.yaml is absent)
+  const shadowNpmHash = shadowPnpmHash
+    ? null
+    : hashFileSync(path.join(shadowPath, "package-lock.json"));
   if (shadowNpmHash) {
     if (!hasBin("npm")) {
-      return { action: "skipped", tool: "npm", message: "npm not on PATH" };
-    }
-    return withRepoLock(repoPath, async () => {
-      const repoNpmHash = hashFileSync(path.join(repoPath, "package-lock.json"));
-      const state = readDepsSyncState(repoPath);
+      results.push({ action: "skipped", tool: "npm", message: "npm not on PATH" });
+    } else {
+      const res = await withRepoLock(repoPath, async (): Promise<DepsSyncResult> => {
+        const repoNpmHash = hashFileSync(path.join(repoPath, "package-lock.json"));
+        const state = readDepsSyncState(repoPath);
 
-      if (repoNpmHash === shadowNpmHash) {
-        if (npmTreeMatchesLock(repoPath)) {
-          if (state.npmLockHash !== shadowNpmHash) {
-            writeDepsSyncState(repoPath, { ...state, npmLockHash: shadowNpmHash });
+        if (repoNpmHash === shadowNpmHash) {
+          if (npmTreeMatchesLock(repoPath)) {
+            if (state.npmLockHash !== shadowNpmHash) {
+              writeDepsSyncState(repoPath, { ...state, npmLockHash: shadowNpmHash });
+            }
+            ensureShadowDepSymlink(repoPath, shadowPath, "node_modules");
+            return {
+              action: "noop",
+              tool: "npm",
+              message: "node_modules matches package-lock.json",
+            };
           }
-          return { action: "noop", tool: "npm", message: "node_modules matches package-lock.json" };
+          opts.onProgress?.(
+            "deps sync: node_modules differs from package-lock.json — running npm ci…",
+          );
+          const r = await run(["npm", "ci", "--no-audit", "--no-fund"], repoPath);
+          if (!r.ok) {
+            return { action: "error", tool: "npm", message: `npm ci failed: ${r.err}` };
+          }
+          writeDepsSyncState(repoPath, { ...state, npmLockHash: shadowNpmHash });
+          ensureShadowDepSymlink(repoPath, shadowPath, "node_modules");
+          return {
+            action: "synced-repo",
+            tool: "npm",
+            message: "synced node_modules with package-lock.json",
+          };
+        }
+
+        if (!opts.allowShadowInstall) {
+          return {
+            action: "skipped",
+            tool: "npm",
+            message: "shadow package-lock.json differs from source checkout — skipped repo install",
+          };
         }
         opts.onProgress?.(
-          "deps sync: node_modules differs from package-lock.json — running npm ci…",
+          "deps sync: shadow package-lock.json differs from checkout — npm ci inside deploy shadow…",
         );
-        const r = await run(["npm", "ci", "--no-audit", "--no-fund"], repoPath);
-        if (!r.ok) {
-          return { action: "error", tool: "npm", message: `npm ci failed: ${r.err}` };
+        unlinkIfSymlink(path.join(shadowPath, "node_modules"));
+        if (npmTreeMatchesLock(shadowPath)) {
+          return {
+            action: "noop",
+            tool: "npm",
+            message: "shadow node_modules matches package-lock.json",
+          };
         }
-        writeDepsSyncState(repoPath, { ...state, npmLockHash: shadowNpmHash });
+        const r = await run(["npm", "ci", "--no-audit", "--no-fund"], shadowPath);
+        if (!r.ok) {
+          return { action: "error", tool: "npm", message: `shadow npm ci failed: ${r.err}` };
+        }
         return {
-          action: "synced-repo",
+          action: "synced-shadow",
           tool: "npm",
-          message: "synced node_modules with package-lock.json",
+          message: "installed exact shadow node_modules",
         };
-      }
-
-      if (!opts.allowShadowInstall) {
-        return {
-          action: "skipped",
-          tool: "npm",
-          message: "shadow package-lock.json differs from source checkout — skipped repo install",
-        };
-      }
-      opts.onProgress?.(
-        "deps sync: shadow package-lock.json differs from checkout — npm ci inside deploy shadow…",
-      );
-      unlinkIfSymlink(path.join(shadowPath, "node_modules"));
-      if (npmTreeMatchesLock(shadowPath)) {
-        return {
-          action: "noop",
-          tool: "npm",
-          message: "shadow node_modules matches package-lock.json",
-        };
-      }
-      const r = await run(["npm", "ci", "--no-audit", "--no-fund"], shadowPath);
-      if (!r.ok) {
-        return { action: "error", tool: "npm", message: `shadow npm ci failed: ${r.err}` };
-      }
-      return {
-        action: "synced-shadow",
-        tool: "npm",
-        message: "installed exact shadow node_modules",
-      };
-    });
+      });
+      if (res.action === "error") return res;
+      results.push(res);
+    }
   }
 
-  return { action: "noop", message: "no pnpm-lock.yaml, uv.lock or package-lock.json" };
+  if (results.length === 0) {
+    return { action: "noop", message: "no pnpm-lock.yaml, uv.lock or package-lock.json" };
+  }
+  if (results.length === 1) return results[0];
+  const priority: Record<DepsSyncResult["action"], number> = {
+    error: 5,
+    "synced-shadow": 4,
+    "synced-repo": 3,
+    skipped: 2,
+    noop: 1,
+  };
+  const top = [...results].sort((a, b) => priority[b.action] - priority[a.action])[0];
+  return {
+    action: top.action,
+    tool: top.tool,
+    message: results.map((r) => r.message).join("; "),
+  };
 }

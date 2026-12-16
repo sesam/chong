@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { computePipeline, type WatchConfig } from "./model";
+import { type WatchConfig, computePipeline } from "./model";
 import { repo } from "./repo";
 import { markLocalStageDeployed } from "./stage-deploy";
 

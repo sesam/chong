@@ -61,7 +61,7 @@ export class BoundedSet<T> extends Set<T> {
 export async function readStreamCapped(
   stream: ReadableStream<Uint8Array> | null | undefined,
   maxBytes = 256 * 1024,
-  logFd?: number,
+  logFd?: number | { fd: number | null },
 ): Promise<string> {
   if (!stream) return "";
   const reader = stream.getReader();
@@ -73,9 +73,10 @@ export async function readStreamCapped(
       const { value, done } = await reader.read();
       if (done) break;
       if (!value || value.byteLength === 0) continue;
-      if (logFd !== undefined) {
+      const fd = typeof logFd === "number" ? logFd : logFd?.fd;
+      if (fd !== undefined && fd !== null) {
         try {
-          writeSync(logFd, value);
+          writeSync(fd, value);
         } catch {
           /* best effort log write */
         }
@@ -323,6 +324,14 @@ export function registerShutdownHook(hook: Omit<CleanupHook, "id">): () => void 
  * (and escalates to SIGKILL) to `-pid`.
  */
 export function registerActiveProcessGroup(pid: number): () => void {
+  const isAlive = () => {
+    try {
+      process.kill(-pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
   return registerShutdownHook({
     sync: () => {
       try {
@@ -330,14 +339,19 @@ export function registerActiveProcessGroup(pid: number): () => void {
       } catch {
         /* already gone */
       }
-      const t = setTimeout(() => {
+    },
+    async: async () => {
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline && isAlive()) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      if (isAlive()) {
         try {
           process.kill(-pid, "SIGKILL");
         } catch {
           /* already gone */
         }
-      }, 2_000);
-      t.unref();
+      }
     },
   });
 }

@@ -46,7 +46,7 @@ function isMissingRemoteRefError(err: string): boolean {
  * `"\304\215.txt"`) — without it those paths come back quoted and don't match a real
  * file, so the later `git reset -- <paths>` silently resyncs nothing for them.
  */
-async function pathsInPatch(cwd: string, patchFile?: string): Promise<string[]> {
+export async function pathsInPatch(cwd: string, patchFile?: string): Promise<string[]> {
   if (!patchFile) return [];
   const r = await git(["apply", "--numstat", "-z", "--", patchFile], cwd);
   if (!r.ok || !r.out) return [];
@@ -648,8 +648,14 @@ export const repo = {
         if (!upd.ok) continue; // HEAD moved under us; rebuild onto the new tip.
 
         // Resync only the paths we committed so they show clean; other staged work stays put.
-        const touched = [...add, ...remove, ...(await pathsInPatch(cwd, input.patchFile))];
-        if (touched.length > 0) await git(["reset", "-q", "--", ...touched], cwd);
+        // `add`/`remove` are cwd-relative; `pathsInPatch` are repo-root-relative.
+        const directTouched = [...add, ...remove];
+        if (directTouched.length > 0) await git(["reset", "-q", "--", ...directTouched], cwd);
+        const patchTouched = await pathsInPatch(cwd, input.patchFile);
+        if (patchTouched.length > 0) {
+          const top = await repo.topLevel(cwd);
+          await git(["reset", "-q", "--", ...patchTouched], top || cwd);
+        }
 
         return { sha: newSha, error: null };
       } finally {

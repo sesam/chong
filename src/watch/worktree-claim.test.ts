@@ -301,6 +301,7 @@ describe("claim field sanitization", () => {
     const claim = parseWorktreeClaim(raw);
     expect(claim).not.toBeNull();
     if (!claim) return;
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional C0/C1 control char verification
     const c1OrControl = /[\x00-\x1f\x7f-\x9f]/;
     expect(c1OrControl.test(claim.user)).toBe(false);
     expect(c1OrControl.test(claim.host ?? "")).toBe(false);

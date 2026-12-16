@@ -198,6 +198,40 @@ export function parseAkkTags(raw: string): Map<string, string> {
 
 // ── workspace operations ─────────────────────────────────────────────────────
 
+/** Prefix-aware SHA comparison (handles akk's 10-char status hashes vs full 64-char SHAs). */
+export function sameSha(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  const la = a.toLowerCase();
+  const lb = b.toLowerCase();
+  if (la === lb) return true;
+  if (la.length < 7 || lb.length < 7) return false;
+  return la.startsWith(lb) || lb.startsWith(la);
+}
+
+/** Resolve the remote trunk tip for an `akk` repo, expanding to full SHA when matching local base. */
+export async function akkTrunkTip(root: string): Promise<{ sha: string; error?: string }> {
+  const stR = await runAkk(["status"], root);
+  if (!stR.ok) return { sha: "", error: stR.err || "akk status failed" };
+  const status = parseAkkStatus(stR.out);
+  if (!status) return { sha: "", error: "could not parse akk status" };
+  const akkCfg = readAkkConfig(root);
+  const rawTrunk = (status.trunk || akkCfg?.base || "").toLowerCase();
+  if (!rawTrunk) return { sha: "", error: "akk repo has no trunk commit" };
+  const fullBase = akkCfg?.base?.toLowerCase();
+  const sha = fullBase?.startsWith(rawTrunk) ? fullBase : rawTrunk;
+  return { sha };
+}
+
+/** Whether `sha` appears on `akk`'s trunk history (status trunk or `akk log`). */
+export async function akkHasCommit(root: string, sha: string): Promise<boolean> {
+  if (!sha) return false;
+  const trunk = await akkTrunkTip(root);
+  if (sameSha(trunk.sha, sha)) return true;
+  const logR = await runAkk(["log", "-n", "200"], root);
+  if (!logR.ok) return false;
+  return parseAkkLog(logR.out).some((c) => sameSha(c.sha, sha));
+}
+
 export async function akkChangedFiles(root: string): Promise<string[]> {
   const r = await runAkk(["status"], root);
   if (!r.ok) return [];
@@ -365,7 +399,10 @@ export async function computeAkkPipeline(
   const commits = logR.ok ? parseAkkLog(logR.out) : [];
   const tags = tagsR.ok ? parseAkkTags(tagsR.out) : new Map<string, string>();
   const akkCfg = readAkkConfig(repoPath);
-  const trunkTip = (status.trunk || akkCfg?.base || commits[0]?.sha || "").toLowerCase();
+  const rawTrunk = (status.trunk || akkCfg?.base || commits[0]?.sha || "").toLowerCase();
+  const fullBase = akkCfg?.base?.toLowerCase() ?? "";
+  // Expand akk status's 10-char prefix to the full 64-char SHA when matching local base.
+  const trunkTip = fullBase && rawTrunk && fullBase.startsWith(rawTrunk) ? fullBase : rawTrunk;
 
   const findCommit = (sha: string): Commit | null => {
     if (!sha) return null;
@@ -384,6 +421,9 @@ export async function computeAkkPipeline(
       commit: findCommit(trunkTip),
       ci: "none",
     });
+  }
+  if (lanes.length === 0) {
+    return { pipeline: null, error: "akk repo has no commits yet", synced };
   }
   const stageTip = (cfg.stageDeployedSha ?? tags.get("current-stage") ?? "").toLowerCase();
   if (stageTip) {

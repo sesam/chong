@@ -287,6 +287,7 @@ function scanJs(src: string, baseLine: number): Cand[] {
             continue;
           }
           if (cc === "\n") {
+            line++;
             i++;
             break;
           } // regex can't span a raw newline → bail
@@ -403,14 +404,30 @@ function scanJs(src: string, baseLine: number): Cand[] {
           continue;
         }
         if (quote === "`" && cc === "$" && src[i + 1] === "{") {
-          // skip the interpolation entirely; treat it as a word boundary
+          // Skip the interpolation with quote-aware brace matching; treat it as a word boundary.
           i += 2;
           let d = 1;
+          let innerQuote: "'" | '"' | "`" | null = null;
           while (i < n && d > 0) {
             const k = src[i];
-            if (k === "{") d++;
-            else if (k === "}") d--;
-            else if (k === "\n") line++;
+            if (innerQuote) {
+              if (k === "\\") {
+                if (src[i + 1] === "\n") line++;
+                i += 2;
+                continue;
+              }
+              if (k === "\n") {
+                line++;
+                if (innerQuote !== "`") innerQuote = null;
+              } else if (k === innerQuote) {
+                innerQuote = null;
+              }
+            } else {
+              if (k === "'" || k === '"' || k === "`") innerQuote = k;
+              else if (k === "{") d++;
+              else if (k === "}") d--;
+              else if (k === "\n") line++;
+            }
             i++;
           }
           value += " ";
@@ -504,15 +521,36 @@ function scanVueTemplate(content: string, lineOf: (offset: number) => number): C
     /<!--[\s\S]*?-->/g,
   );
 
-  // Raw text nodes between tags, with `{{ … }}` interpolations stripped out.
-  for (const m of tpl.matchAll(/>([^<]+)</g)) {
-    const raw = m[1];
+  // Raw text nodes between tags (skipping tag attribute bodies so `v-if="n > 0"` doesn't split
+  // an opening tag and leak already-wrapped `:title="t('…')"` attributes as raw text).
+  let idx = 0;
+  while (idx < tpl.length) {
+    if (tpl[idx] === "<") {
+      idx++;
+      let q: '"' | "'" | null = null;
+      while (idx < tpl.length) {
+        const ch = tpl[idx];
+        if (q) {
+          if (ch === "\\") idx++;
+          else if (ch === q) q = null;
+        } else if (ch === '"' || ch === "'") {
+          q = ch;
+        } else if (ch === ">") {
+          idx++;
+          break;
+        }
+        idx++;
+      }
+      continue;
+    }
+    const textStart = idx;
+    while (idx < tpl.length && tpl[idx] !== "<") idx++;
+    const raw = tpl.slice(textStart, idx);
     const text = raw.replace(/\{\{[\s\S]*?\}\}/g, " ");
     if (localeSignal(text)) {
-      const at = (m.index ?? 0) + 1; // past the '>'
       out.push({
         value: text.trim().replace(/\s+/g, " "),
-        line: lineOf(at),
+        line: lineOf(textStart),
         wrapped: false,
         kind: "hardcoded",
         escape: false,
@@ -622,13 +660,50 @@ export function findUntranslated(content: string, filename: string): Untranslate
  * new-side line numbers per file. Used to scope a commit scan to lines the commit
  * actually introduced, so pre-existing strings aren't re-flagged.
  */
+function unquoteGitPath(raw: string): string {
+  if (!raw.startsWith('"') || !raw.endsWith('"')) return raw;
+  const inner = raw.slice(1, -1);
+  const bytes: number[] = [];
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === "\\" && i + 1 < inner.length) {
+      const oct = inner.slice(i + 1, i + 4);
+      if (/^[0-7]{3}$/.test(oct)) {
+        bytes.push(Number.parseInt(oct, 8));
+        i += 3;
+        continue;
+      }
+      const next = inner[i + 1];
+      const map: Record<string, number> = {
+        a: 7,
+        b: 8,
+        f: 12,
+        n: 10,
+        r: 13,
+        t: 9,
+        v: 11,
+        '"': 34,
+        "\\": 92,
+      };
+      if (next in map) {
+        bytes.push(map[next]);
+        i++;
+        continue;
+      }
+    }
+    const encoded = new TextEncoder().encode(ch);
+    for (const b of encoded) bytes.push(b);
+  }
+  return new TextDecoder().decode(new Uint8Array(bytes));
+}
+
 export function addedLineNumbers(diff: string): Map<string, Set<number>> {
   const map = new Map<string, Set<number>>();
   let file: string | null = null;
   let cursor = 0;
   for (const raw of diff.split("\n")) {
     if (raw.startsWith("+++ ")) {
-      const p = raw.slice(4).trim();
+      const p = unquoteGitPath(raw.slice(4).trim());
       file = p === "/dev/null" ? null : p.replace(/^[ab]\//, "");
       if (file && !map.has(file)) map.set(file, new Set());
       continue;

@@ -75,7 +75,14 @@ export async function runChecks(
       results.push({ name: ck.name, status: "skipped", detail: "no matching files", ran: "" });
       continue;
     }
-    const extra = ck.scope === "files" ? (wholeRepo ? ["."] : matched) : [];
+    const extra =
+      ck.scope === "files"
+        ? wholeRepo
+          ? ["."]
+          : ck.cwd
+            ? matched.map((f) => path.relative(cwd, path.join(repoPath, f)))
+            : matched
+        : [];
     const argv = [...splitArgv(ck.cmd), ...extra];
     let fixed = false;
     if (opts.fix && ck.fixCmd) {

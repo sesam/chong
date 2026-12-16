@@ -44,7 +44,8 @@ const NONE: RepoSupports = {
 function ruffPrefix(repoPath: string): string {
   if (Bun.which("uv")) return "uv run --no-sync ruff";
   const venv = path.join(repoPath, ".venv", "bin", "ruff");
-  return existsSync(venv) ? venv : "ruff";
+  if (!existsSync(venv)) return "ruff";
+  return /\s/.test(venv) ? `"${venv}"` : venv;
 }
 
 function pythonChecks(repoPath: string): RepoCheck[] {
@@ -87,6 +88,18 @@ function sanitizeConfigured(checks: unknown, repoPath: string): RepoCheck[] {
         `chong: refusing .chong/config.json check "${ck.name}" (${repoPath}) — command contains a shell metacharacter.`,
       );
       continue;
+    }
+    if (ck.cwd !== undefined) {
+      if (
+        typeof ck.cwd !== "string" ||
+        path.isAbsolute(ck.cwd) ||
+        ck.cwd.split(/[\\/]/).includes("..")
+      ) {
+        console.error(
+          `chong: refusing .chong/config.json check "${ck.name}" (${repoPath}) — cwd must be a safe repo-relative path.`,
+        );
+        continue;
+      }
     }
     ok.push(ck as RepoCheck);
   }

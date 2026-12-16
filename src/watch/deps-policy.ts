@@ -77,7 +77,7 @@ export async function readDepsPolicy(repoPath: string): Promise<DepsPolicy> {
     return { minimumReleaseAge: DEFAULT_MINIMUM_RELEASE_AGE_MINUTES };
   }
 
-  const match = text.match(/^minimumReleaseAge:\s*(\d+)\s*$/m);
+  const match = text.match(/^minimumReleaseAge:\s*(\d+)\s*(?:#.*)?$/m);
   const minimumReleaseAge = match
     ? Number.parseInt(match[1], 10)
     : DEFAULT_MINIMUM_RELEASE_AGE_MINUTES;
@@ -119,7 +119,11 @@ export function isRegistrySigned(trust: TrustMeta): boolean {
 }
 
 function bumpKind(from: string, to: string): "patch" | "minor" | "major" | "unknown" {
-  const parse = (v: string) => v.replace(/^[^\d]*/, "").split(/[.+-]/).map((n) => Number.parseInt(n, 10));
+  const parse = (v: string) =>
+    v
+      .replace(/^[^\d]*/, "")
+      .split(/[.+-]/)
+      .map((n) => Number.parseInt(n, 10));
   const [a, b] = [parse(from), parse(to)];
   if (a.length < 3 || b.length < 3 || [a[0], a[1], b[0], b[1]].some((n) => !Number.isFinite(n))) {
     return "unknown";
@@ -149,7 +153,11 @@ export function classifyRelease(
   const notSmall: string[] = [];
 
   if (!isVettedForFreshRelease(target.trust)) untrusted.push("no provenance");
-  if (current?.trust && isVettedForFreshRelease(current.trust) && !isVettedForFreshRelease(target.trust)) {
+  if (
+    current?.trust &&
+    isVettedForFreshRelease(current.trust) &&
+    !isVettedForFreshRelease(target.trust)
+  ) {
     untrusted.push("provenance lost since installed version");
   }
 
@@ -260,7 +268,8 @@ export function releaseShapeFromManifest(
   if (!manifest) return null;
   return {
     fileCount: typeof manifest.dist?.fileCount === "number" ? manifest.dist.fileCount : null,
-    unpackedSize: typeof manifest.dist?.unpackedSize === "number" ? manifest.dist.unpackedSize : null,
+    unpackedSize:
+      typeof manifest.dist?.unpackedSize === "number" ? manifest.dist.unpackedSize : null,
     dependencies: Object.keys(manifest.dependencies ?? {}),
     installScripts: INSTALL_SCRIPTS.filter((s) => Boolean(manifest.scripts?.[s])),
     publisher: parseNpmUser(manifest._npmUser).publisher,
@@ -319,7 +328,9 @@ function slimVersion(v: RegistryVersionMeta, publishedAt: string | null): Regist
     _npmUser: v._npmUser,
     dist: v.dist
       ? {
-          attestations: v.dist.attestations ? { provenance: v.dist.attestations.provenance } : undefined,
+          attestations: v.dist.attestations
+            ? { provenance: v.dist.attestations.provenance }
+            : undefined,
           signatures: v.dist.signatures,
           fileCount: v.dist.fileCount,
           unpackedSize: v.dist.unpackedSize,
@@ -372,7 +383,10 @@ async function fetchVersionsMeta(
           headers: { accept: "application/json" },
           signal: AbortSignal.timeout(20_000),
         });
-        remember(version, res.ok ? slimVersion((await res.json()) as RegistryVersionMeta, null) : null);
+        remember(
+          version,
+          res.ok ? slimVersion((await res.json()) as RegistryVersionMeta, null) : null,
+        );
       }
       return out;
     }

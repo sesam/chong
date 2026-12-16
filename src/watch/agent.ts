@@ -160,10 +160,13 @@ export function fenceUntrustedText(label: string, text: string): string {
     const isControl = code < 32 && code !== 9 && code !== 10;
     if (!isControl && code !== 127) stripped += text[i];
   }
+  // Neutralize any literal closing fence tag inside untrusted text so repo content
+  // cannot break out of `<untrusted-data>...</untrusted-data>`.
+  const safe = stripped.replace(/<\/untrusted-data>/gi, "</untrusted-data\\>");
   const capped =
-    stripped.length > FENCE_MAX_CHARS
-      ? `${stripped.slice(0, FENCE_MAX_CHARS)}\n… [truncated, ${stripped.length - FENCE_MAX_CHARS} more chars]`
-      : stripped;
+    safe.length > FENCE_MAX_CHARS
+      ? `${safe.slice(0, FENCE_MAX_CHARS)}\n… [truncated, ${safe.length - FENCE_MAX_CHARS} more chars]`
+      : safe;
   return [
     `<untrusted-data label="${label}">`,
     capped,

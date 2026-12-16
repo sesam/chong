@@ -56,7 +56,7 @@ import {
   stageDeployedShaBucket,
 } from "./stage-deploy";
 import type { Pipeline } from "./types";
-import { detectVcs } from "./vcs";
+import { detectVcs, sameSha } from "./vcs";
 import {
   WORKTREE_CLAIM_TOUCH_MS,
   type WorktreeClaim,
@@ -141,7 +141,10 @@ export async function runWatch(
   let refreshing = false;
   let lastFrame: string | null = null;
   const warnedBlocks = new BoundedSet<string>(1000); // "branch@sha" pairs already warned as blocked
-  const checkedShas = new BoundedSet<string>(2000); // shas that have been through post-commit checks
+  // Track local vs remote checks separately: a local commit fast-forward pushed to origin/main
+  // keeps the exact same SHA and must still run remote post-commit fixes (i18n, lockfile, format).
+  const checkedLocalShas = new BoundedSet<string>(2000);
+  const checkedRemoteShas = new BoundedSet<string>(2000);
   // Separate queues per shadow tree: main-shadow work (checks/inject/maintain) never blocks
   // stage deploys (`stage-deploy` shadow) or target deploys (`target-*` shadows).
   let mainQueue = Promise.resolve();
@@ -187,6 +190,7 @@ export async function runWatch(
   const refreshDeployTargets = async (): Promise<DeployTarget[]> => {
     const r = await resolveDeployTargets(cfg.repoPath);
     deployTargets = r.targets;
+    ui.hasDeployTargets = r.targets.length > 0;
     const errs = r.errors.join("\n");
     if (errs !== lastTargetErrors) for (const e of r.errors) addNotice(c.yellow(`⚠ targets: ${e}`));
     lastTargetErrors = errs;
@@ -245,6 +249,7 @@ export async function runWatch(
     stageDeploy: null,
     canDeployProdLocally: !!prodDeployCmd,
     worktreeOverride: null,
+    hasDeployTargets: deployTargets.length > 0,
   };
 
   // minChongBuild is re-checked on every poll, not only at start: an always-on watch would
@@ -259,6 +264,9 @@ export async function runWatch(
     staleChong = msg;
     ui.staleChong = msg;
     if (msg) {
+      pendingStageDeploySha = null;
+      stageDeployAt = null;
+      syncStageDeployUi();
       addNotice(c.red(`✗ chong too old for this repo — auto-deploy paused. ${msg.split("\n")[0]}`));
     } else {
       addNotice(c.green("✓ chong meets this repo's minChongBuild — auto-deploy resumed"));
@@ -451,14 +459,14 @@ export async function runWatch(
    */
   function armStageDeployCooldown(mainTip: string, reason: string): void {
     if (!localStageDeploy || !mainTip || staleChong) return;
-    if (cfg.stageDeployedSha && cfg.stageDeployedSha === mainTip) {
+    if (sameSha(cfg.stageDeployedSha, mainTip)) {
       pendingStageDeploySha = null;
       stageDeployAt = null;
       stageDeployBlockedForTip = null;
       syncStageDeployUi();
       return;
     }
-    if (stageDeployBlockedForTip === mainTip) return;
+    if (sameSha(stageDeployBlockedForTip, mainTip)) return;
     if (stageDeploying) return;
     // Another watch is mid-deploy — wait; refresh will re-arm when the claim clears.
     if (remoteStageClaim && !isClaimStale(remoteStageClaim)) {
@@ -468,7 +476,7 @@ export async function runWatch(
       return;
     }
 
-    const reset = pendingStageDeploySha !== mainTip;
+    const reset = !sameSha(pendingStageDeploySha, mainTip);
     // refresh() calls this on every poll. Re-arming an already-running countdown for the
     // same tip pushed the deadline out by a full cooldown each time — with a 15s poll and
     // a 60s cooldown it never elapsed, so the auto-deploy never fired.
@@ -489,7 +497,7 @@ export async function runWatch(
     if (!localStageDeploy || !pipeline || !stageDeployCmd || stageDeploying) return;
     const tip = pendingStageDeploySha ?? pipeline.lanes[0]?.tip;
     if (!tip) return;
-    if (cfg.stageDeployedSha === tip) {
+    if (sameSha(cfg.stageDeployedSha, tip)) {
       pendingStageDeploySha = null;
       stageDeployAt = null;
       syncStageDeployUi();
@@ -984,7 +992,7 @@ export async function runWatch(
       prodBucket && !prodDeploying ? readDeployClaim(prodBucket) : Promise.resolve(null),
     ]);
     if (stageLive?.commit) cfg.stageDeployedSha = stageLive.commit;
-    if (prodLive) cfg.prodDeployedSha = prodLive.commit;
+    if (prodLive?.commit) cfg.prodDeployedSha = prodLive.commit;
     remoteStageClaim =
       stageClaim && !isClaimStale(stageClaim) && stageClaim.sha ? stageClaim : null;
     remoteProdClaim = prodClaim && !isClaimStale(prodClaim) && prodClaim.sha ? prodClaim : null;
@@ -1023,7 +1031,8 @@ export async function runWatch(
         // Rebased SHAs are the same commits: carry over "already checked" / "new" marks
         // so a rebase does not re-run post-commit checks on them.
         for (const [from, to] of s.rewritten) {
-          if (checkedShas.has(from)) checkedShas.add(to);
+          if (checkedLocalShas.has(from)) checkedLocalShas.add(to);
+          if (checkedRemoteShas.has(from)) checkedRemoteShas.add(to);
           if (localBaseline?.has(from)) localBaseline.add(to);
           if (newLocalShas.has(from)) newLocalShas.add(to);
         }
@@ -1057,8 +1066,8 @@ export async function runWatch(
         for (const cm of p.incoming) {
           if (!baseline.has(cm.sha)) {
             newShas.add(cm.sha);
-            if (!checkedShas.has(cm.sha)) {
-              checkedShas.add(cm.sha);
+            if (!checkedRemoteShas.has(cm.sha)) {
+              checkedRemoteShas.add(cm.sha);
               const sha = cm.sha;
               const run = () => runCommitChecks(sha, "remote");
               mainQueue = mainQueue.then(run, run);
@@ -1068,8 +1077,8 @@ export async function runWatch(
         for (const cm of p.localCommits) {
           if (!localBaseline!.has(cm.sha)) {
             newLocalShas.add(cm.sha);
-            if (!checkedShas.has(cm.sha)) {
-              checkedShas.add(cm.sha);
+            if (!checkedLocalShas.has(cm.sha)) {
+              checkedLocalShas.add(cm.sha);
               const sha = cm.sha;
               const run = () => runCommitChecks(sha, "local");
               mainQueue = mainQueue.then(run, run);
@@ -1079,6 +1088,7 @@ export async function runWatch(
       }
       pipeline = p;
       if (ui.selectedGap > p.gaps.length - 1) ui.selectedGap = Math.max(0, p.gaps.length - 1);
+      if (ui.confirm !== null && ui.confirm >= p.gaps.length) ui.confirm = null;
       ui.status = error ? c.yellow(`⚠ ${error}`) : ui.status;
       const mainTip = p.lanes[0]?.tip;
       if (localStageDeploy) {
@@ -1144,18 +1154,18 @@ export async function runWatch(
     if (!pipeline) return;
     const gap = pipeline.gaps[idx];
     if (!gap) return;
-    if (holdForStaleChong(`${gap.from} → ${gap.to}`, () => void promoteGap(idx, mode))) return;
     ui.confirm = null;
+    if (holdForStaleChong(`${gap.from} → ${gap.to}`, () => void doPromote(idx, mode))) return;
 
     if ((mode === "local" || mode === "force") && gap.to === "prod" && prodDeployCmd) {
-      // Deploy the stage lane tip — the same commit a remote promote would have pushed,
-      // so local and remote ship identical content.
-      const stageTip = pipeline.lanes.find((l) => l.name === "stage")?.tip;
-      if (!stageTip) {
-        ui.status = c.red("✗ no stage tip to deploy to prod");
+      // Deploy the upstream lane tip (`gap.from`, typically `stage`, or `main` on `--branches main,prod`).
+      const fromTip = pipeline.lanes.find((l) => l.name === gap.from)?.tip;
+      if (!fromTip) {
+        ui.status = c.red(`✗ no ${gap.from} tip to deploy to prod`);
         paint();
         return;
       }
+      const stageTip = fromTip;
       if (remoteProdClaim && !isClaimStale(remoteProdClaim) && mode !== "force") {
         ui.status = c.yellow(
           `⏳ prod deploy already in progress by ${formatClaimHolder(remoteProdClaim)} — [f] to force`,
@@ -1257,6 +1267,11 @@ export async function runWatch(
 
   async function doMaintenance(): Promise<void> {
     if (!pipeline || maintaining) return;
+    if (isAkkRepo) {
+      ui.status = c.yellow("⚠ maintenance ([m]) is not supported on akk repos yet");
+      paint();
+      return;
+    }
     maintaining = true;
     ui.busy = true;
     ui.maintenance = { running: true, steps: [], prompts: [] };
@@ -1389,14 +1404,18 @@ export async function runWatch(
     });
   }
 
+  let pickerTargets: DeployTarget[] = [];
+
   async function openTargetPicker(): Promise<void> {
     const tip = pipeline?.lanes[0]?.tip;
     if (!tip) return;
+    const snapshot = [...deployTargets];
+    pickerTargets = snapshot;
     ui.targetPicker = {
       loading: true,
       sel: 0,
       confirm: null,
-      items: deployTargets.map((t) => ({
+      items: snapshot.map((t) => ({
         name: describeTarget(t),
         label: t.name,
         status: c.dim("…"),
@@ -1404,24 +1423,33 @@ export async function runWatch(
       })),
     };
     paint();
-    const statuses = await Promise.all(
-      deployTargets.map((t) => targetStatus(cfg.repoPath, t, tip)),
-    );
-    if (!ui.targetPicker) return;
-    ui.targetPicker.items = deployTargets.map((t, i) => ({
-      name: describeTarget(t),
-      label: t.name,
-      status: formatStatus(statuses[i]),
-      auto: t.auto === true,
-    }));
-    ui.targetPicker.loading = false;
-    paint();
+    try {
+      const statuses = await Promise.all(snapshot.map((t) => targetStatus(cfg.repoPath, t, tip)));
+      if (!ui.targetPicker) return;
+      ui.targetPicker.items = snapshot.map((t, i) => ({
+        name: describeTarget(t),
+        label: t.name,
+        status: formatStatus(statuses[i]),
+        auto: t.auto === true,
+      }));
+      ui.targetPicker.loading = false;
+      paint();
+    } catch (e) {
+      ui.targetPicker = null;
+      ui.status = c.red(
+        `✗ failed to load deploy targets: ${e instanceof Error ? e.message : String(e)}`,
+      );
+      paint();
+    }
   }
 
-  async function deployTarget(t: DeployTarget, reason: string): Promise<void> {
+  async function deployTarget(
+    t: DeployTarget,
+    reason: string,
+  ): Promise<Awaited<ReturnType<typeof runTargetDeploy>>["action"] | "skipped"> {
     const tip = pipeline?.lanes[0]?.tip;
     const mainBranch = pipeline?.lanes[0]?.name ?? "main";
-    if (!tip || targetDeploying) return;
+    if (!tip || targetDeploying) return "skipped";
     targetDeploying = true;
     ui.busy = true;
     let step = "starting";
@@ -1449,11 +1477,13 @@ export async function runWatch(
           ? c.yellow(`⚠ ${res.message}`)
           : c.red(`✗ ${res.message}`);
       addNotice(ui.status);
+      return res.action;
     } catch (e) {
       ui.status = c.red(
         `✗ ${t.name} deploy crashed: ${e instanceof Error ? e.message : String(e)}`,
       );
       addNotice(ui.status);
+      return "error";
     } finally {
       targetDeployLive = null;
       targetDeploying = false;
@@ -1476,13 +1506,21 @@ export async function runWatch(
     if (Date.now() - autoTargetTipAt < cfg.deployCooldownSec * 1000) return;
     const t = deployTargets.find((x) => x.auto && !autoTargetTried.has(`${x.name}@${tip}`));
     if (!t) return;
-    autoTargetTried.add(`${t.name}@${tip}`);
+    const key = `${t.name}@${tip}`;
+    autoTargetTried.add(key);
     const run = async () => {
       try {
         const fresh = (await refreshDeployTargets()).find((x) => x.name === t.name && x.auto);
         if (!fresh) return; // removed, or no longer auto, since the last read
         const st = await targetStatus(cfg.repoPath, fresh, tip);
-        if (st.stale && !st.claim) await deployTarget(fresh, "auto");
+        if (!st.stale) return;
+        if (st.claim) {
+          // Another watch temporarily holds the claim — retry after cooldown instead of giving up forever.
+          autoTargetTried.delete(key);
+          return;
+        }
+        const action = await deployTarget(fresh, "auto");
+        if (action === "deferred") autoTargetTried.delete(key);
       } catch (e) {
         addNotice(c.red(`✗ ${t.name} auto-deploy: ${e instanceof Error ? e.message : String(e)}`));
       }
@@ -1495,11 +1533,13 @@ export async function runWatch(
     if (!tp) return;
     if (tp.confirm) {
       if (s === "y") {
-        const t = deployTargets[tp.sel];
+        const t = pickerTargets[tp.sel];
         ui.targetPicker = null;
         if (t) {
           const go = () => {
-            const run = () => deployTarget(t, "manual");
+            const run = async () => {
+              await deployTarget(t, "manual");
+            };
             targetQueue = targetQueue.then(run, run); // run even if the previous item rejected
           };
           if (!holdForStaleChong(`deploy ${t.name}`, go)) go();
@@ -1512,7 +1552,7 @@ export async function runWatch(
     else if (s === "\x1b[A" || s === "k") tp.sel = Math.max(0, tp.sel - 1);
     else if (s === "\x1b[B" || s === "j") tp.sel = Math.min(tp.items.length - 1, tp.sel + 1);
     else if (s === "\r" || s === "\n") {
-      const t = deployTargets[tp.sel];
+      const t = pickerTargets[tp.sel];
       if (t && !tp.loading) {
         tp.confirm = `Deploy ${describeTarget(t)} @ ${pipeline?.lanes[0]?.tip.slice(0, 7)} to PRODUCTION from this machine (\`${effectiveTargetCmd(cfg.repoPath, t)}\`)?`;
       }
@@ -1714,6 +1754,7 @@ export async function runWatch(
       case "o":
         // Override a foreign worktree claim — only meaningful when we do not own it.
         if (!worktreeOwned && foreignWorktreeClaim) {
+          ui.confirm = null;
           if (!isWorktreeClaimActive(shadowPath)) {
             // Free or stale — no live owner to steal from, so act immediately exactly
             // as before: no extra keypress in the common case.

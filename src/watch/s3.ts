@@ -81,19 +81,34 @@ export function resolveStaticAwsCreds(
 ): StaticAwsCreds | null {
   const endpoint = env.AWS_ENDPOINT_URL_S3 || env.AWS_ENDPOINT_URL || undefined;
   const envRegion = env.AWS_REGION || env.AWS_DEFAULT_REGION || undefined;
+  const profile = getDeployAwsProfile() || env.AWS_PROFILE || env.AWS_DEFAULT_PROFILE || "default";
+  const credsFile = env.AWS_SHARED_CREDENTIALS_FILE || path.join(awsDir, "credentials");
+  const configFile = env.AWS_CONFIG_FILE || path.join(awsDir, "config");
+
   if (env.AWS_ACCESS_KEY_ID && env.AWS_SECRET_ACCESS_KEY) {
+    let region = envRegion;
+    if (!region) {
+      try {
+        const configMtime = safeMtime(configFile);
+        if (configMtime >= 0) {
+          const configSections =
+            profile === "default" ? ["default"] : [`profile ${profile}`, profile];
+          const cfg = parseIniSection(readFileSync(configFile, "utf8"), configSections);
+          region = cfg.region || undefined;
+        }
+      } catch {
+        /* best effort */
+      }
+    }
     return {
       accessKeyId: env.AWS_ACCESS_KEY_ID,
       secretAccessKey: env.AWS_SECRET_ACCESS_KEY,
       ...(env.AWS_SESSION_TOKEN ? { sessionToken: env.AWS_SESSION_TOKEN } : {}),
-      ...(envRegion ? { region: envRegion } : {}),
+      ...(region ? { region } : {}),
       ...(endpoint ? { endpoint } : {}),
     };
   }
 
-  const profile = getDeployAwsProfile() || env.AWS_PROFILE || env.AWS_DEFAULT_PROFILE || "default";
-  const credsFile = env.AWS_SHARED_CREDENTIALS_FILE || path.join(awsDir, "credentials");
-  const configFile = env.AWS_CONFIG_FILE || path.join(awsDir, "config");
   const cacheKey = `${profile}|${credsFile}|${configFile}|${envRegion ?? ""}|${endpoint ?? ""}`;
   const credsMtime = safeMtime(credsFile);
   const configMtime = safeMtime(configFile);
@@ -106,6 +121,9 @@ export function resolveStaticAwsCreds(
   ) {
     return credsCache.value;
   }
+
+  // Credentials or config changed on disk — give native S3 a fresh chance if it was disabled.
+  nativeDisabledBuckets.clear();
 
   let value: StaticAwsCreds | null = null;
   try {
@@ -228,19 +246,24 @@ function isS3NotFoundError(err: unknown): boolean {
 }
 
 function isS3StructuralRedirect(err: unknown): boolean {
+  const code = String((err as { code?: unknown })?.code ?? "");
   const msg = err instanceof Error ? err.message : String(err);
-  return /PermanentRedirect|AuthorizationHeaderMalformed|InvalidAccessKeyId|ExpiredToken|301/i.test(
-    msg,
+  // Bun's S3Client puts the AWS XML error code in `err.code` and prose in `err.message`.
+  // Exclude transient ExpiredToken so refreshed credentials can still use native S3.
+  return /PermanentRedirect|AuthorizationHeaderMalformed|InvalidAccessKeyId|301/i.test(
+    `${code} ${msg}`,
   );
 }
 
 // ── aws CLI fallback (bounded timeout + full pipe drain + try/catch) ─────────
 
-async function awsReadText(
+export type S3ReadDetailed = { ok: true; text: string | null } | { ok: false; error: string };
+
+async function awsReadTextDetailed(
   bucket: string,
   key: string,
   timeoutMs = S3_OP_TIMEOUT_MS,
-): Promise<string | null> {
+): Promise<S3ReadDetailed> {
   const uri = `s3://${bucket}/${key}`;
   try {
     const proc = Bun.spawn(["aws", "s3", "cp", uri, "-", "--quiet"], {
@@ -249,15 +272,24 @@ async function awsReadText(
       timeout: timeoutMs,
       env: deployAwsEnv(process.env, { AWS_PAGER: "" }),
     });
-    const [out, _err, code] = await Promise.all([
+    const [out, err, code] = await Promise.all([
       new Response(proc.stdout).text(),
       new Response(proc.stderr).text(),
       proc.exited,
     ]);
-    if (code !== 0) return null;
-    return out;
-  } catch {
-    return null;
+    if (proc.signalCode !== null && proc.killed) {
+      return { ok: false, error: `aws s3 cp timed out after ${Math.round(timeoutMs / 1000)}s` };
+    }
+    if (code !== 0) {
+      const msg = err.trim();
+      if (!msg || /\b(NoSuchKey|404|Not\s*Found|does not exist)\b/i.test(msg)) {
+        return { ok: true, text: null };
+      }
+      return { ok: false, error: msg };
+    }
+    return { ok: true, text: out };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
 }
 
@@ -333,23 +365,39 @@ async function awsDeleteObject(
 
 // ── Public S3 object helpers ─────────────────────────────────────────────────
 
+export async function s3ReadTextDetailed(
+  bucket: string,
+  key: string,
+  timeoutMs = S3_OP_TIMEOUT_MS,
+): Promise<S3ReadDetailed> {
+  const client = getNativeClient(bucket);
+  if (client) {
+    try {
+      const text = await withOpTimeout(
+        client.file(key).text(),
+        timeoutMs,
+        `s3 get ${bucket}/${key}`,
+      );
+      return { ok: true, text };
+    } catch (err) {
+      if (isS3NotFoundError(err)) return { ok: true, text: null };
+      if (isS3StructuralRedirect(err)) nativeDisabledBuckets.add(bucket);
+      if (customClientFactory) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+      return awsReadTextDetailed(bucket, key, timeoutMs);
+    }
+  }
+  return awsReadTextDetailed(bucket, key, timeoutMs);
+}
+
 export async function s3ReadText(
   bucket: string,
   key: string,
   timeoutMs = S3_OP_TIMEOUT_MS,
 ): Promise<string | null> {
-  const client = getNativeClient(bucket);
-  if (client) {
-    try {
-      return await withOpTimeout(client.file(key).text(), timeoutMs, `s3 get ${bucket}/${key}`);
-    } catch (err) {
-      if (isS3NotFoundError(err)) return null;
-      if (isS3StructuralRedirect(err)) nativeDisabledBuckets.add(bucket);
-      if (customClientFactory) return null;
-      return awsReadText(bucket, key, timeoutMs);
-    }
-  }
-  return awsReadText(bucket, key, timeoutMs);
+  const res = await s3ReadTextDetailed(bucket, key, timeoutMs);
+  return res.ok ? res.text : null;
 }
 
 export async function s3WriteText(

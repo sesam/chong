@@ -58,7 +58,7 @@ import {
 } from "./runtime";
 import { s3ReadText } from "./s3";
 import { formatUnresolvedSummary, scanUnresolvedImports } from "./unresolved-imports";
-import { akkTag, detectVcs, readAkkConfig } from "./vcs";
+import { akkTag, akkTrunkTip, detectVcs, sameSha } from "./vcs";
 import {
   WORKTREE_CLAIM_TOUCH_MS,
   releaseWorktreeClaim,
@@ -441,13 +441,17 @@ export function validateMarkerBucketName(
  */
 export function stageDeployedShaBucket(repoPath: string): string | null {
   const raw = loadRepoDeployConfig(repoPath).stageDeployedShaBucket;
-  return raw ? validateMarkerBucketName(repoPath, "stageDeployedShaBucket", raw) : null;
+  return typeof raw === "string" && raw
+    ? validateMarkerBucketName(repoPath, "stageDeployedShaBucket", raw)
+    : null;
 }
 
 /** Production marker bucket, or null when this repo has none configured (see {@link validateMarkerBucketName}). */
 export function prodDeployedShaBucket(repoPath: string): string | null {
   const raw = loadRepoDeployConfig(repoPath).prodDeployedShaBucket;
-  return raw ? validateMarkerBucketName(repoPath, "prodDeployedShaBucket", raw) : null;
+  return typeof raw === "string" && raw
+    ? validateMarkerBucketName(repoPath, "prodDeployedShaBucket", raw)
+    : null;
 }
 
 /**
@@ -528,8 +532,17 @@ function packageJsonStageDeploy(repoPath: string): string | null {
  * LynxCraft FRONTEND script. Preferring `deploy:stage` is what makes this work on any repo
  * without a flag — the repo states how it deploys, in the place a reader looks first.
  */
+export function configuredStageDeployCmd(repoPath: string): string | null {
+  const raw = loadRepoDeployConfig(repoPath).stageDeployCmd;
+  const configured = typeof raw === "string" ? raw.trim() : "";
+  return configured ? rejectUnsafeConfiguredCmd(repoPath, "stageDeployCmd", configured) : null;
+}
+
 export function defaultStageDeployCmd(repoPath: string): string | null {
-  const configured = loadRepoDeployConfig(repoPath).stageDeployCmd?.trim();
+  const raw = loadRepoDeployConfig(repoPath).stageDeployCmd;
+  const configured = typeof raw === "string" ? raw.trim() : "";
+  // Refuse unsafe configured commands outright (return null) rather than falling through
+  // to the built-in FRONTEND script or package.json default.
   if (configured) return rejectUnsafeConfiguredCmd(repoPath, "stageDeployCmd", configured);
 
   if (hasFrontendStageDeployScript(repoPath)) {
@@ -567,7 +580,8 @@ function packageJsonProdDeploy(repoPath: string): string | null {
  * when there is nothing to run locally, rather than offering a choice it cannot honour.
  */
 export function defaultProdDeployCmd(repoPath: string): string | null {
-  const configured = loadRepoDeployConfig(repoPath).prodDeployCmd?.trim();
+  const raw = loadRepoDeployConfig(repoPath).prodDeployCmd;
+  const configured = typeof raw === "string" ? raw.trim() : "";
   if (configured) return rejectUnsafeConfiguredCmd(repoPath, "prodDeployCmd", configured);
 
   if (hasFrontendStageDeployScript(repoPath)) {
@@ -1058,7 +1072,7 @@ export function liveTipCoversSha(
   tipTree: string | null,
 ): boolean {
   const tip = tipCommit.toLowerCase();
-  if (live.commit && live.commit === tip) return true;
+  if (live.commit && sameSha(live.commit, tip)) return true;
   if (live.tree && tipTree && live.tree === tipTree.toLowerCase()) return true;
   return false;
 }
@@ -1089,81 +1103,94 @@ export async function runDeployCommand(
     env?: Record<string, string>;
   } = {},
 ): Promise<{ ok: boolean; output: string; aborted?: boolean; logPath?: string | null }> {
+  if (opts.shouldAbort?.()) {
+    return {
+      ok: false,
+      output: "aborted: lost deploy claim before start",
+      aborted: true,
+      logPath: null,
+    };
+  }
   const maxMs = deployTimeoutMs(opts.timeoutMs);
-  const logHandle = opts.logMeta ? openDeployLogFile(opts.logMeta.target, opts.logMeta.sha) : null;
+  const openedLog = opts.logMeta ? openDeployLogFile(opts.logMeta.target, opts.logMeta.sha) : null;
+  const logRef: { fd: number | null } | undefined = openedLog ? { fd: openedLog.fd } : undefined;
 
-  const proc = Bun.spawn(["bash", "-c", cmd], {
-    cwd: shadowPath,
-    stdout: "pipe",
-    stderr: "pipe",
-    detached: true,
-    env: deployAwsEnv(process.env, {
-      CI: "true",
-      FORCE: "1",
-      DEPLOY_SKIP_INSTALL: process.env.DEPLOY_SKIP_INSTALL ?? "1",
-      SKIP_SOURCEMAP: process.env.SKIP_SOURCEMAP ?? "1",
-      HOME: process.env.HOME ?? homedir(),
-      // The deploy script logs one row per deploy. cwd is a throwaway shadow worktree,
-      // so without this the row is written there and discarded with it.
-      ...(historyFile ? { DEPLOY_HISTORY_FILE: historyFile } : {}),
-      ...opts.env,
-    }),
-  });
-  const unregisterGroup = registerActiveProcessGroup(proc.pid);
-
-  // Negative pid signals the whole process group `detached` created above, not just `bash`.
-  const killGroup = (signal: "SIGTERM" | "SIGKILL") => {
-    try {
-      process.kill(-proc.pid, signal);
-    } catch {
-      /* process group already gone */
-    }
-  };
-
+  let unregisterGroup = () => {};
   let aborted = false;
   let timedOut = false;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
   let hardTimer: ReturnType<typeof setTimeout> | undefined;
-  let resolveHard!: (v: "hard-timeout") => void;
-  const hardRace = new Promise<"hard-timeout">((r) => {
-    resolveHard = r;
-  });
-
-  const triggerKill = (reason: "abort" | "timeout") => {
-    if (aborted || timedOut) return;
-    if (reason === "abort") aborted = true;
-    else timedOut = true;
-    killGroup("SIGTERM");
-    killTimer = setTimeout(() => {
-      killGroup("SIGKILL");
-      // Bound drain even if a daemonized grandchild escaped the process group via setsid().
-      hardTimer = setTimeout(() => resolveHard("hard-timeout"), 5_000);
-      hardTimer.unref();
-    }, ABORT_KILL_GRACE_MS);
-    killTimer.unref();
-  };
-
-  const poll = setInterval(() => {
-    if (opts.shouldAbort?.()) triggerKill("abort");
-  }, 2_000);
-  poll.unref();
-
-  const overallTimer = setTimeout(() => triggerKill("timeout"), maxMs);
-  overallTimer.unref();
-
-  const drain = (async () => {
-    const [stdout, stderr, code] = await Promise.all([
-      readStreamCapped(proc.stdout, 256 * 1024, logHandle?.fd),
-      readStreamCapped(proc.stderr, 256 * 1024, logHandle?.fd),
-      proc.exited,
-    ]);
-    return { stdout, stderr, code };
-  })();
-
+  let poll: ReturnType<typeof setInterval> | undefined;
+  let overallTimer: ReturnType<typeof setTimeout> | undefined;
   let stdout = "";
   let stderr = "";
   let code = -1;
+
   try {
+    const proc = Bun.spawn(["bash", "-c", cmd], {
+      cwd: shadowPath,
+      stdout: "pipe",
+      stderr: "pipe",
+      detached: true,
+      env: deployAwsEnv(process.env, {
+        CI: "true",
+        FORCE: "1",
+        DEPLOY_SKIP_INSTALL: process.env.DEPLOY_SKIP_INSTALL ?? "1",
+        SKIP_SOURCEMAP: process.env.SKIP_SOURCEMAP ?? "1",
+        HOME: process.env.HOME ?? homedir(),
+        // The deploy script logs one row per deploy. cwd is a throwaway shadow worktree,
+        // so without this the row is written there and discarded with it.
+        ...(historyFile ? { DEPLOY_HISTORY_FILE: historyFile } : {}),
+        ...opts.env,
+      }),
+    });
+    unregisterGroup = registerActiveProcessGroup(proc.pid);
+
+    // Negative pid signals the whole process group `detached` created above, not just `bash`.
+    const killGroup = (signal: "SIGTERM" | "SIGKILL") => {
+      try {
+        process.kill(-proc.pid, signal);
+      } catch {
+        /* process group already gone */
+      }
+    };
+
+    let resolveHard!: (v: "hard-timeout") => void;
+    const hardRace = new Promise<"hard-timeout">((r) => {
+      resolveHard = r;
+    });
+
+    const triggerKill = (reason: "abort" | "timeout") => {
+      if (aborted || timedOut) return;
+      if (reason === "abort") aborted = true;
+      else timedOut = true;
+      killGroup("SIGTERM");
+      killTimer = setTimeout(() => {
+        killGroup("SIGKILL");
+        // Bound drain even if a daemonized grandchild escaped the process group via setsid().
+        hardTimer = setTimeout(() => resolveHard("hard-timeout"), 5_000);
+        hardTimer.unref();
+      }, ABORT_KILL_GRACE_MS);
+      killTimer.unref();
+    };
+
+    poll = setInterval(() => {
+      if (opts.shouldAbort?.()) triggerKill("abort");
+    }, 2_000);
+    poll.unref();
+
+    overallTimer = setTimeout(() => triggerKill("timeout"), maxMs);
+    overallTimer.unref();
+
+    const drain = (async () => {
+      const [out, err, exitCode] = await Promise.all([
+        readStreamCapped(proc.stdout, 256 * 1024, logRef),
+        readStreamCapped(proc.stderr, 256 * 1024, logRef),
+        proc.exited,
+      ]);
+      return { stdout: out, stderr: err, code: exitCode };
+    })();
+
     const settled = await Promise.race([drain, hardRace]);
     if (settled === "hard-timeout") {
       stderr = timedOut
@@ -1174,25 +1201,31 @@ export async function runDeployCommand(
     }
   } finally {
     unregisterGroup();
-    clearInterval(poll);
-    clearTimeout(overallTimer);
+    if (poll) clearInterval(poll);
+    if (overallTimer) clearTimeout(overallTimer);
     if (killTimer) clearTimeout(killTimer);
     if (hardTimer) clearTimeout(hardTimer);
-    closeFdSafe(logHandle?.fd);
+    if (logRef) {
+      // Null out fd BEFORE closing so any background stream reader after hard-timeout
+      // never writes into a recycled POSIX file descriptor.
+      const fd = logRef.fd;
+      logRef.fd = null;
+      closeFdSafe(fd ?? undefined);
+    }
   }
 
   const ok = code === 0 && !aborted && !timedOut;
   let logPath: string | null = null;
-  if (logHandle) {
+  if (openedLog) {
     if (ok) {
       // Remove log on success to keep ~/.chong/logs clean; keep only failures.
       try {
-        unlinkSync(logHandle.path);
+        unlinkSync(openedLog.path);
       } catch {
         /* ignore */
       }
     } else {
-      logPath = logHandle.path;
+      logPath = openedLog.path;
       pruneDeployLogs();
     }
   }
@@ -1272,47 +1305,59 @@ export function startClaimHeartbeat(
     timeoutMs?: number;
     onProgress?: (msg: string) => void;
   } = {},
-): () => void {
-  if (!bucket || !claim) return () => {};
-  const beat = opts.heartbeat ?? heartbeatDeployClaim;
+): () => Promise<void> {
+  if (!bucket || !claim) return async () => {};
   const intervalMs = opts.intervalMs ?? CLAIM_HEARTBEAT_MS;
   const timeoutMs = opts.timeoutMs ?? HEARTBEAT_ATTEMPT_TIMEOUT_MS;
+  const beat =
+    opts.heartbeat ?? ((b: string, cl: DeployClaim) => heartbeatDeployClaim(b, cl, "", timeoutMs));
   const note = opts.onProgress ?? (() => {});
+  let stopped = false;
   let lost = false;
   // In-flight guard: a slow S3 round-trip must not let the next tick stack on top of it —
   // overlapping heartbeats can complete out of order and race the claim-release logic.
-  let inFlight = false;
+  let currentTick: Promise<void> | null = null;
   let consecutiveFailures = 0;
   const tick = async () => {
-    if (lost || inFlight) return;
-    inFlight = true;
-    try {
-      const ok = await withTimeout(beat(bucket, claim), timeoutMs, "heartbeat timed out");
-      consecutiveFailures = 0;
-      if (!ok) {
-        lost = true;
-        onLost();
+    if (stopped || lost || currentTick) return;
+    const p = (async () => {
+      try {
+        const ok = await withTimeout(beat(bucket, claim), timeoutMs, "heartbeat timed out");
+        if (stopped) return;
+        consecutiveFailures = 0;
+        if (!ok) {
+          lost = true;
+          onLost();
+        }
+      } catch (err) {
+        if (stopped) return;
+        consecutiveFailures += 1;
+        const msg = err instanceof Error ? err.message : String(err);
+        note(
+          `deploy: heartbeat attempt failed (${consecutiveFailures}/${HEARTBEAT_FAILURE_LIMIT}) — ${msg.slice(0, 160)}`,
+        );
+        if (consecutiveFailures >= HEARTBEAT_FAILURE_LIMIT && !lost) {
+          lost = true;
+          note("deploy: heartbeat failed repeatedly — treating claim as lost");
+          onLost();
+        }
+      } finally {
+        currentTick = null;
       }
-    } catch (err) {
-      consecutiveFailures += 1;
-      const msg = err instanceof Error ? err.message : String(err);
-      note(
-        `deploy: heartbeat attempt failed (${consecutiveFailures}/${HEARTBEAT_FAILURE_LIMIT}) — ${msg.slice(0, 160)}`,
-      );
-      if (consecutiveFailures >= HEARTBEAT_FAILURE_LIMIT && !lost) {
-        lost = true;
-        note("deploy: heartbeat failed repeatedly — treating claim as lost");
-        onLost();
-      }
-    } finally {
-      inFlight = false;
-    }
+    })();
+    currentTick = p;
+    await p;
   };
   const timer = setInterval(() => {
     void tick();
   }, intervalMs);
+  timer.unref();
   void tick();
-  return () => clearInterval(timer);
+  return async () => {
+    stopped = true;
+    clearInterval(timer);
+    if (currentTick) await currentTick.catch(() => {});
+  };
 }
 
 /**
@@ -1372,13 +1417,22 @@ async function runBuildPhase(
   target: "stage" | "prod",
   sha: string,
   note: (msg: string) => void,
+  shouldAbort?: () => boolean,
 ): Promise<StageDeployResult | null> {
   note(`deploy ${target}: building ${sha.slice(0, 7)} (before taking the deploy claim)…`);
   const run = await runDeployCommand(shadowPath, deployCmd, undefined, {
     env: { DEPLOY_PHASE: "build" },
     logMeta: { target: `${target}-build`, sha },
+    shouldAbort,
   });
   if (run.ok) return null;
+  if (run.aborted) {
+    return {
+      action: "deferred",
+      message: `${target} build cancelled (lint gate ran fixes)`,
+      sha,
+    };
+  }
   const where = run.logPath ? ` (full log: ${run.logPath})` : "";
   const tail = run.output.slice(-1500).split("\n").slice(-3).join(" | ");
   return {
@@ -1392,8 +1446,9 @@ async function runBuildPhase(
  * Lint the files changed between `baseSha` and HEAD in the shadow worktree.
  * When baseSha is null, skip the gate (first deploy).
  *
- * `onTreeTouched` fires when the gate goes past its first lint run into the fix path,
- * which may rewrite files in the shadow: a build that ran alongside it is then rebuilt.
+ * `onTreeTouched` fires (and is awaited) when the gate goes past its first lint run into
+ * the fix path, which may rewrite files in the shadow: a concurrent build is stopped first
+ * and rebuilt after the tree settles.
  */
 async function lintGate(
   repoPath: string,
@@ -1404,7 +1459,7 @@ async function lintGate(
   baseSha: string | null,
   tip: string,
   agent: boolean,
-  onTreeTouched?: () => void,
+  onTreeTouched?: () => void | Promise<void>,
 ): Promise<StageDeployResult | null> {
   if (!baseSha) return null;
 
@@ -1413,58 +1468,64 @@ async function lintGate(
 
   let run = await runLint(shadowPath, files);
   if (run.ok) return null;
-  onTreeTouched?.();
+  await onTreeTouched?.();
 
-  // Try --fix via the existing stage-diff helpers (uses origin/stage as base when present).
-  const stageTip = await repo.tip(repoPath, remote, stageBranch);
-  if (stageTip) {
-    const fix = await runLintFix(repoPath, shadowPath, remote, mainBranch, mainBranch, stageBranch);
-    if (fix.committed && fix.pushed) {
+  // Pass the exact `baseSha..tip` file list directly — works on trunk-based repos without
+  // an `origin/stage` branch and avoids touching unrelated history when a stale ref exists.
+  const fix = await runLintFix(
+    repoPath,
+    shadowPath,
+    remote,
+    mainBranch,
+    mainBranch,
+    stageBranch,
+    files,
+  );
+  if (fix.committed && fix.pushed) {
+    return {
+      action: "fixed",
+      message: "lint fix pushed to main — redeploy after tip moves",
+      sha: tip,
+    };
+  }
+  // The fix did not land on origin (push or commit failed), so the shadow now holds
+  // changes `tip` does not. Re-linting it would pass and the deploy would build
+  // tip-plus-fix while every marker recorded `tip`. Never deploy a tree that isn't tip.
+  const head = await git(["rev-parse", "HEAD"], shadowPath);
+  const dirty = await git(["status", "--porcelain", "--untracked-files=no"], shadowPath);
+  if (head.out !== tip || dirty.out !== "") {
+    return {
+      action: "blocked",
+      message: `lint fix did not reach ${mainBranch} (${(fix.error ?? "shadow differs from tip").slice(0, 160)}) — not deploying a tree that differs from ${tip.slice(0, 7)}`,
+      sha: tip,
+    };
+  }
+  run = await runLint(shadowPath, files);
+  if (run.ok) return null;
+
+  if (agent && isAgentableLintFailure(run.errors)) {
+    const summary = [
+      "lint errors before local stage deploy:",
+      formatLintSummary(run.errors),
+      "",
+      run.output.slice(0, 4000),
+    ].join("\n");
+    const agentRes = await tryAgentLintFix(
+      repoPath,
+      shadowPath,
+      summary,
+      files,
+      remote,
+      mainBranch,
+    );
+    if (agentRes.fixed) {
       return {
         action: "fixed",
-        message: "lint fix pushed to main — redeploy after tip moves",
+        message: "lint agent fixed → pushed to main — redeploy after tip moves",
         sha: tip,
       };
     }
-    // The fix did not land on origin (push or commit failed), so the shadow now holds
-    // changes `tip` does not. Re-linting it would pass and the deploy would build
-    // tip-plus-fix while every marker recorded `tip`. Never deploy a tree that isn't tip.
-    const head = await git(["rev-parse", "HEAD"], shadowPath);
-    const dirty = await git(["status", "--porcelain", "--untracked-files=no"], shadowPath);
-    if (head.out !== tip || dirty.out !== "") {
-      return {
-        action: "blocked",
-        message: `lint fix did not reach ${mainBranch} (${(fix.error ?? "shadow differs from tip").slice(0, 160)}) — not deploying a tree that differs from ${tip.slice(0, 7)}`,
-        sha: tip,
-      };
-    }
-    run = await runLint(shadowPath, files);
-    if (run.ok) return null;
-
-    if (agent && isAgentableLintFailure(run.errors)) {
-      const summary = [
-        "lint errors before local stage deploy:",
-        formatLintSummary(run.errors),
-        "",
-        run.output.slice(0, 4000),
-      ].join("\n");
-      const agentRes = await tryAgentLintFix(
-        repoPath,
-        shadowPath,
-        summary,
-        files,
-        remote,
-        mainBranch,
-      );
-      if (agentRes.fixed) {
-        return {
-          action: "fixed",
-          message: "lint agent fixed → pushed to main — redeploy after tip moves",
-          sha: tip,
-        };
-      }
-      return { action: "blocked", message: agentRes.message, sha: tip };
-    }
+    return { action: "blocked", message: agentRes.message, sha: tip };
   }
 
   const preview = formatLintSummary(run.errors).slice(0, 300);
@@ -1657,69 +1718,11 @@ export async function runLocalProdDeploy(
   let deployShadowPath: string | null = null;
   let stopWorktreeTouch: (() => void) | null = null;
   let prebuiltShadowPath: string | null = null;
-  if (phased) {
-    const unregisterPrebuild = registerShutdownHook({
-      sync: () => {
-        if (deployShadowPath) releaseWorktreeClaim(deployShadowPath, opts.processId);
-      },
-    });
-    try {
-      const shadow = await prepareShadow(repoPath, sha, opts.processId, "prod-deploy", note);
-      if (shadow.claimed && shadow.shadowPath) deployShadowPath = shadow.shadowPath;
-      if (shadow.error || !shadow.shadowPath) {
-        return { action: "blocked", message: `shadow: ${shadow.error}`, sha };
-      }
-      stopWorktreeTouch = startDeployWorktreeTouch(shadow.shadowPath, opts.processId);
-      const built = await runBuildPhase(shadow.shadowPath, deployCmd, "prod", sha, note);
-      if (built) return built;
-      prebuiltShadowPath = shadow.shadowPath;
-    } finally {
-      unregisterPrebuild();
-      if (!prebuiltShadowPath) {
-        stopWorktreeTouch?.();
-        if (deployShadowPath) releaseWorktreeClaim(deployShadowPath, opts.processId);
-      }
-    }
-  }
+  let heldClaim: DeployClaim | null = null;
+  let stopHeartbeat: () => Promise<void> = async () => {};
 
-  const dropPrebuiltShadow = () => {
-    stopWorktreeTouch?.();
-    if (deployShadowPath) releaseWorktreeClaim(deployShadowPath, opts.processId);
-  };
-  let gate: Awaited<ReturnType<typeof claimOrDefer>>;
-  try {
-    gate = await claimOrDefer(markerBucket, sha, opts.processId, "prod", {
-      force,
-      onProgress: note,
-    });
-  } catch (err) {
-    dropPrebuiltShadow();
-    throw err;
-  }
-  if (!gate.proceed) {
-    dropPrebuiltShadow();
-    return gate.result;
-  }
-  let heldClaim = gate.claim;
-
-  let claimLost = false;
-  const stopHeartbeat = startClaimHeartbeat(
-    markerBucket,
-    heldClaim,
-    () => {
-      claimLost = true;
-      // shouldAbort below is `claimLost && !force`, so with force set losing the claim
-      // does not abort anything — say so, rather than telling the operator an upload is
-      // aborting while it keeps running.
-      note(
-        force
-          ? "deploy prod: lost soft claim mid-upload — continuing (forced)"
-          : "deploy prod: lost soft claim mid-upload — aborting",
-      );
-    },
-    { onProgress: note },
-  );
-
+  // Single shutdown hook covering prebuild, claimOrDefer wait, and upload so SIGINT/SIGTERM
+  // during `claimOrDefer` never leaks the prod-deploy worktree claim.
   const unregisterShutdown = registerShutdownHook({
     sync: () => {
       if (deployShadowPath) releaseWorktreeClaim(deployShadowPath, opts.processId);
@@ -1730,6 +1733,43 @@ export async function runLocalProdDeploy(
   });
 
   try {
+    if (phased) {
+      const shadow = await prepareShadow(repoPath, sha, opts.processId, "prod-deploy", note);
+      if (shadow.claimed && shadow.shadowPath) deployShadowPath = shadow.shadowPath;
+      if (shadow.error || !shadow.shadowPath) {
+        return { action: "blocked", message: `shadow: ${shadow.error}`, sha };
+      }
+      stopWorktreeTouch = startDeployWorktreeTouch(shadow.shadowPath, opts.processId);
+      const built = await runBuildPhase(shadow.shadowPath, deployCmd, "prod", sha, note);
+      if (built) return built;
+      prebuiltShadowPath = shadow.shadowPath;
+    }
+
+    const gate = await claimOrDefer(markerBucket, sha, opts.processId, "prod", {
+      force,
+      onProgress: note,
+    });
+    if (!gate.proceed) return gate.result;
+    heldClaim = gate.claim;
+
+    let claimLost = false;
+    stopHeartbeat = startClaimHeartbeat(
+      markerBucket,
+      heldClaim,
+      () => {
+        claimLost = true;
+        // shouldAbort below is `claimLost && !force`, so with force set losing the claim
+        // does not abort anything — say so, rather than telling the operator an upload is
+        // aborting while it keeps running.
+        note(
+          force
+            ? "deploy prod: lost soft claim mid-upload — continuing (forced)"
+            : "deploy prod: lost soft claim mid-upload — aborting",
+        );
+      },
+      { onProgress: note },
+    );
+
     const lost = await confirmClaimBeforeUpload(markerBucket, heldClaim, sha, "prod", force);
     if (lost) return lost;
 
@@ -1796,7 +1836,7 @@ export async function runLocalProdDeploy(
       }
     }
 
-    stopHeartbeat();
+    await stopHeartbeat();
     if (markerBucket && heldClaim) {
       const relErr = await releaseDeployClaim(markerBucket, heldClaim);
       if (relErr) note(`deploy prod: claim release failed (${relErr.slice(0, 80)})`);
@@ -1863,7 +1903,7 @@ export async function runLocalProdDeploy(
     if (deployShadowPath) {
       releaseWorktreeClaim(deployShadowPath, opts.processId);
     }
-    stopHeartbeat();
+    await stopHeartbeat();
     if (markerBucket && heldClaim) {
       const relErr = await releaseDeployClaim(markerBucket, heldClaim);
       if (relErr) note(`deploy prod: claim release failed (${relErr.slice(0, 80)})`);
@@ -1889,14 +1929,28 @@ export async function runLocalStageDeploy(
   opts: {
     agent?: boolean;
     importScan?: boolean;
+    force?: boolean;
+    forceGate?: boolean;
     onProgress?: (msg: string) => void;
     processId: string;
   },
 ): Promise<StageDeployResult> {
   const isAkk = detectVcs(repoPath)?.kind === "akk";
-  const tip = isAkk
-    ? (readAkkConfig(repoPath)?.base ?? "")
-    : await repo.tip(repoPath, remote, mainBranch);
+  const force = opts.force === true;
+  const forceGate = opts.forceGate === true;
+  let tip = "";
+  if (isAkk) {
+    const akk = await akkTrunkTip(repoPath);
+    if (!akk.sha) {
+      return {
+        action: "error",
+        message: akk.error ?? `could not resolve ${remote}/${mainBranch}`,
+      };
+    }
+    tip = akk.sha;
+  } else {
+    tip = await repo.tip(repoPath, remote, mainBranch);
+  }
   if (!tip) return { action: "error", message: `could not resolve ${remote}/${mainBranch}` };
 
   const live = await resolveLiveStageTip(repoPath, stageBranch);
@@ -1904,8 +1958,8 @@ export async function runLocalStageDeploy(
     ? { ok: false, out: "", err: "" }
     : await git(["rev-parse", `${tip}^{tree}`], repoPath);
   const tipTree = tipTreeRes.ok ? tipTreeRes.out.toLowerCase() : null;
-  if (liveTipCoversSha(live, tip, tipTree)) {
-    if (live.commit !== tip.toLowerCase()) {
+  if (!force && liveTipCoversSha(live, tip, tipTree)) {
+    if (!isAkk && live.commit !== tip.toLowerCase()) {
       await markLocalStageDeployed(repoPath, tip, stageBranch);
     }
     return { action: "noop", message: `stage already at ${tip.slice(0, 7)}`, sha: tip };
@@ -1921,7 +1975,7 @@ export async function runLocalStageDeploy(
     shadowPath: null,
     stopTouch: null,
   };
-  let stopHeartbeat: () => void = () => {};
+  let stopHeartbeat: () => Promise<void> = async () => {};
   let heldClaim: DeployClaim | null = null;
   let claimLost = false;
   const unregisterShutdown = registerShutdownHook({
@@ -1952,39 +2006,52 @@ export async function runLocalStageDeploy(
     deploy.stopTouch = startDeployWorktreeTouch(shadowPath, opts.processId);
 
     // The import scan is ~0.5s and runs first, so it never reads files a build is regenerating.
-    if (opts.importScan !== false) {
+    if (opts.importScan !== false && !forceGate) {
       note("deploy stage: unresolved-import scan…");
       const importGate = await unresolvedImportGate(shadowPath, tip);
       if (importGate) return importGate;
     }
 
-    note("deploy stage: lint gate…");
     let treeTouched = false;
-    const lintP = lintGate(
-      repoPath,
-      shadowPath,
-      remote,
-      mainBranch,
-      stageBranch,
-      already,
-      tip,
-      opts.agent !== false,
-      () => {
-        treeTouched = true;
-      },
-    );
-    const buildP = phased ? runBuildPhase(shadowPath, deployCmd, "stage", tip, note) : null;
-    const [lintRes, buildRes] = await Promise.allSettled([lintP, buildP]);
-    if (lintRes.status === "rejected") throw lintRes.reason;
-    if (lintRes.value) return lintRes.value;
-    if (buildRes.status === "rejected") throw buildRes.reason;
-    if (buildRes.value) return buildRes.value;
-    // The lint fix path ran while the build was reading the tree. The gate only lets a deploy
-    // through when the shadow is back at `tip` and clean, but the build may have caught it
-    // mid-fix, so build again from the settled tree.
-    if (phased && treeTouched) {
-      const rebuilt = await runBuildPhase(shadowPath, deployCmd, "stage", tip, note);
-      if (rebuilt) return rebuilt;
+    let abortBuild = false;
+    const buildP = phased
+      ? runBuildPhase(shadowPath, deployCmd, "stage", tip, note, () => abortBuild)
+      : null;
+
+    let lintResult: StageDeployResult | null = null;
+    if (!forceGate && !isAkk) {
+      note("deploy stage: lint gate…");
+      const lintP = lintGate(
+        repoPath,
+        shadowPath,
+        remote,
+        mainBranch,
+        stageBranch,
+        already,
+        tip,
+        opts.agent !== false,
+        async () => {
+          treeTouched = true;
+          abortBuild = true;
+          // Stop any in-flight build BEFORE lint fixes mutate/clean shadowPath.
+          if (buildP) await buildP.catch(() => {});
+        },
+      );
+      lintResult = await lintP;
+      if (lintResult) {
+        abortBuild = true;
+        if (buildP) await buildP.catch(() => {});
+        return lintResult;
+      }
+    }
+
+    if (buildP) {
+      const buildRes = await buildP;
+      if (!treeTouched && buildRes) return buildRes;
+      if (treeTouched) {
+        const rebuilt = await runBuildPhase(shadowPath, deployCmd, "stage", tip, note);
+        if (rebuilt) return rebuilt;
+      }
     }
     return null;
   })();
@@ -1993,7 +2060,7 @@ export async function runLocalStageDeploy(
     const gatesFailed = await gatesP;
     if (gatesFailed) return gatesFailed;
     const [claimRes] = await Promise.allSettled([
-      claimOrDefer(markerBucket, tip, opts.processId, "stage", { onProgress: note }),
+      claimOrDefer(markerBucket, tip, opts.processId, "stage", { force, onProgress: note }),
     ]);
 
     if (claimRes.status === "fulfilled" && claimRes.value.proceed) {
@@ -2003,9 +2070,11 @@ export async function runLocalStageDeploy(
         heldClaim,
         () => {
           claimLost = true;
-          // Unlike the prod path, stage has no `force` option — shouldAbort below is a plain
-          // `claimLost`, so losing the claim always aborts here; the message stays accurate.
-          note("deploy stage: lost soft claim mid-upload — aborting");
+          note(
+            force
+              ? "deploy stage: lost soft claim mid-upload — continuing (forced)"
+              : "deploy stage: lost soft claim mid-upload — aborting",
+          );
         },
         { onProgress: note },
       );
@@ -2023,10 +2092,16 @@ export async function runLocalStageDeploy(
         claim: heldClaim,
         liveAtStart: already,
         remoteRef: `${remote}/${mainBranch}`,
+        force,
       },
       {
         readClaim: () => (markerBucket ? readDeployClaim(markerBucket) : Promise.resolve(null)),
         fetchRemoteTip: async () => {
+          if (isAkk) {
+            const akk = await akkTrunkTip(repoPath);
+            if (akk.error) return { error: akk.error };
+            return { sha: akk.sha };
+          }
           const err = await repo.fetch(repoPath, remote, [mainBranch]);
           if (err) return { error: err };
           return { sha: await repo.tip(repoPath, remote, mainBranch) };
@@ -2035,7 +2110,7 @@ export async function runLocalStageDeploy(
           (await resolveLiveStageTip(repoPath, stageBranch, { includeTree: false })).commit,
       },
     );
-    if (stale) return stale;
+    if (stale && !force) return stale;
 
     note(
       phased
@@ -2043,7 +2118,7 @@ export async function runLocalStageDeploy(
         : `deploy stage: running ${deployCmd}…`,
     );
     const run = await runDeployCommand(shadow.shadowPath, deployCmd, deployHistoryPath(repoPath), {
-      shouldAbort: () => claimLost,
+      shouldAbort: () => claimLost && !force,
       logMeta: { target: "stage", sha: tip },
       ...(phased ? { env: { DEPLOY_PHASE: "upload" } } : {}),
     });
@@ -2074,19 +2149,21 @@ export async function runLocalStageDeploy(
         note(`deploy stage: live, but S3 marker failed (${s3Err.slice(0, 120)})`);
         await alertMarkerMismatch("stage", s3Err, note);
       }
-      const treeRes = await git(["rev-parse", `${tip}^{tree}`], repoPath);
-      if (treeRes.ok && treeRes.out) {
-        const treeErr = await writeS3DeployedTree(markerBucket, treeRes.out);
-        if (treeErr) {
-          note(`deploy stage: live, but S3 tree marker failed (${treeErr.slice(0, 120)})`);
-          await alertMarkerMismatch("stage", treeErr, note);
+      if (!isAkk) {
+        const treeRes = await git(["rev-parse", `${tip}^{tree}`], repoPath);
+        if (treeRes.ok && treeRes.out) {
+          const treeErr = await writeS3DeployedTree(markerBucket, treeRes.out);
+          if (treeErr) {
+            note(`deploy stage: live, but S3 tree marker failed (${treeErr.slice(0, 120)})`);
+            await alertMarkerMismatch("stage", treeErr, note);
+          }
+        } else {
+          note(`deploy stage: live, but could not resolve tree for ${tip.slice(0, 7)}`);
         }
-      } else {
-        note(`deploy stage: live, but could not resolve tree for ${tip.slice(0, 7)}`);
       }
     }
 
-    stopHeartbeat();
+    await stopHeartbeat();
     if (markerBucket && heldClaim) {
       const relErr = await releaseDeployClaim(markerBucket, heldClaim);
       if (relErr) note(`deploy stage: claim release failed (${relErr.slice(0, 80)})`);
@@ -2133,7 +2210,7 @@ export async function runLocalStageDeploy(
     if (deploy.shadowPath) {
       releaseWorktreeClaim(deploy.shadowPath, opts.processId);
     }
-    stopHeartbeat();
+    await stopHeartbeat();
     if (markerBucket && heldClaim) {
       const relErr = await releaseDeployClaim(markerBucket, heldClaim);
       if (relErr) note(`deploy stage: claim release failed (${relErr.slice(0, 80)})`);

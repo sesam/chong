@@ -140,7 +140,16 @@ export async function runLint(
 ): Promise<{ ok: boolean; output: string; errors: LintError[] }> {
   if (files.length === 0) return { ok: true, output: "", errors: [] };
 
-  const args = ["oxlint", "--no-error-on-unmatched-pattern", "--format", "json", ...files];
+  // `--quiet` suppresses warnings so warning-heavy diffs don't blow past the 256 KB stdout cap
+  // and truncate the JSON document (`parseOxlintErrors` ignores warnings anyway).
+  const args = [
+    "oxlint",
+    "--quiet",
+    "--no-error-on-unmatched-pattern",
+    "--format",
+    "json",
+    ...files,
+  ];
   if (fix) args.splice(1, 0, "--fix");
 
   let run: Run;
