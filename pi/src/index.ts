@@ -28,6 +28,10 @@ async function handler(req: Request): Promise<Response> {
     const auth = authenticate(req);
     if (!auth) return jsonErr(401, "unauthorized");
 
+    if (path === "/api/v1/user" && req.method === "GET") {
+      return Response.json({ uid: auth.user, display_name: auth.user });
+    }
+
     if (path === "/api/cls" && req.method === "POST") {
       const body = (await req.json().catch(() => ({}))) as { title?: string; repo?: string };
       return await createCL(auth, body);
@@ -38,11 +42,14 @@ async function handler(req: Request): Promise<Response> {
 
     const idMatch = path.match(/^\/api\/cls\/([^/]+)(\/upload)?$/);
     if (idMatch) {
-      const id = idMatch[1] ?? "";
+      const id = decodeURIComponent(idMatch[1] ?? "");
       const suffix = idMatch[2];
-      if (suffix === "/upload" && req.method === "POST") {
-        const body = (await req.json().catch(() => ({}))) as { sha?: string };
-        return uploadCL(auth, id, body);
+      if (suffix === "/upload") {
+        if (req.method === "POST") {
+          const body = (await req.json().catch(() => ({}))) as { sha?: string };
+          return uploadCL(auth, id, body);
+        }
+        return jsonErr(405, "method not allowed");
       }
       if (req.method === "GET") return getCL(id);
       if (req.method === "DELETE") return deleteCL(auth, id);
@@ -54,7 +61,7 @@ async function handler(req: Request): Promise<Response> {
 
     const commitMatch = path.match(/^\/api\/commit\/([^/]+)$/);
     if (commitMatch && req.method === "GET") {
-      return await showCommit(commitMatch[1] ?? "", url.searchParams);
+      return await showCommit(decodeURIComponent(commitMatch[1] ?? ""), url.searchParams);
     }
   }
 
@@ -64,6 +71,8 @@ async function handler(req: Request): Promise<Response> {
 const server = Bun.serve({
   port: config.port,
   hostname: config.bind,
+  // Disable Bun's 10s idle timeout so SSE merges, Anthropic coaching, and slow git-http packs don't drop.
+  idleTimeout: 0,
   fetch: handler,
   error(err: Error) {
     console.error(err);

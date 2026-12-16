@@ -46,19 +46,59 @@ export async function handleGitHttp(req: Request, pathInfo: string): Promise<Res
     stderr: "pipe",
   });
 
+  // Drain stderr concurrently (capped to 16 KB) so a chatty hook/fsck never deadlocks the pipe.
+  const stderrPromise = (async () => {
+    const reader = proc.stderr.getReader();
+    const chunks: Uint8Array[] = [];
+    let kept = 0;
+    const CAP = 16 * 1024;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value && kept < CAP) {
+          const slice = value.subarray(0, CAP - kept);
+          chunks.push(slice);
+          kept += slice.byteLength;
+        }
+      }
+    } catch {
+      /* ignore */
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(kept);
+    let off = 0;
+    for (const ch of chunks) {
+      merged.set(ch, off);
+      off += ch.byteLength;
+    }
+    return new TextDecoder().decode(merged);
+  })();
+
+  let reqReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   // Stream request body to CGI stdin without buffering the entire pack in memory.
   const pumpStdin = (async () => {
     try {
       if (req.body && req.method !== "GET" && req.method !== "HEAD") {
-        const reader = req.body.getReader();
+        reqReader = req.body.getReader();
         while (true) {
-          const { value, done } = await reader.read();
+          const { value, done } = await reqReader.read();
           if (done) break;
-          if (value && value.byteLength > 0) proc.stdin.write(value);
+          if (value && value.byteLength > 0) {
+            proc.stdin.write(value);
+            await proc.stdin.flush();
+          }
         }
       }
+    } catch {
+      /* client disconnected or child exited early */
     } finally {
-      proc.stdin.end();
+      try {
+        proc.stdin.end();
+      } catch {
+        /* ignore */
+      }
     }
   })();
 
@@ -85,9 +125,15 @@ export async function handleGitHttp(req: Request, pathInfo: string): Promise<Res
   }
 
   if (!split) {
-    stdoutReader.releaseLock();
-    await pumpStdin.catch(() => {});
-    const stderr = await new Response(proc.stderr).text();
+    await stdoutReader.cancel().catch(() => {});
+    try {
+      proc.kill();
+    } catch {
+      /* ignore */
+    }
+    await reqReader?.cancel().catch(() => {});
+    await pumpStdin;
+    const stderr = await stderrPromise;
     await proc.exited;
     return new Response(`git-http-backend produced no headers: ${stderr.slice(0, 400)}`, {
       status: 502,
@@ -121,8 +167,8 @@ export async function handleGitHttp(req: Request, pathInfo: string): Promise<Res
         const { value, done } = await stdoutReader.read();
         if (done) {
           controller.close();
-          await pumpStdin.catch(() => {});
-          await new Response(proc.stderr).text().catch(() => {});
+          await pumpStdin;
+          await stderrPromise;
           await proc.exited;
         } else if (value) {
           controller.enqueue(value);
@@ -133,11 +179,15 @@ export async function handleGitHttp(req: Request, pathInfo: string): Promise<Res
     },
     cancel() {
       stdoutReader.cancel().catch(() => {});
+      reqReader?.cancel().catch(() => {});
       try {
         proc.kill();
       } catch {
         /* ignore */
       }
+      void pumpStdin;
+      void stderrPromise;
+      void proc.exited.catch(() => {});
     },
   });
 

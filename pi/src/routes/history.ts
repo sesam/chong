@@ -7,10 +7,18 @@ import { jsonErr } from "../util";
 export async function listHistory(params: URLSearchParams): Promise<Response> {
   const repo = params.get("repo");
   const author = params.get("author") ?? undefined;
-  const limit = Number(params.get("limit") ?? "50");
+  const rawLimit = Number(params.get("limit") ?? "50");
+  const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(1, Math.floor(rawLimit))) : 50;
   if (!repo) return jsonErr(400, "repo query param required");
 
-  const commits = await git.log(repo, { limit, author });
+  let commits: Awaited<ReturnType<typeof git.log>>;
+  try {
+    commits = await git.log(repo, { limit, author });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (msg.startsWith("invalid repo name:")) return jsonErr(400, msg);
+    throw e;
+  }
   return Response.json(
     commits.map((cmt) => ({
       sha: cmt.sha,
@@ -23,27 +31,36 @@ export async function listHistory(params: URLSearchParams): Promise<Response> {
   );
 }
 
-export async function showCommit(
-  sha: string,
-  params: URLSearchParams,
-): Promise<Response> {
+export async function showCommit(sha: string, params: URLSearchParams): Promise<Response> {
   const repo = params.get("repo");
   if (!repo) return jsonErr(400, "repo query param required");
 
-  const data = await git.show(repo, sha);
+  let data: Awaited<ReturnType<typeof git.show>>;
+  try {
+    data = await git.show(repo, sha);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (msg.startsWith("invalid repo name:") || msg.startsWith("invalid commit sha:")) {
+      return jsonErr(400, msg);
+    }
+    if (msg.startsWith("repo not found:")) return jsonErr(404, msg);
+    throw e;
+  }
 
   let coaching: string | null = null;
   if (config.anthropicApiKey) {
-    coaching = dao.getCoaching(sha);
+    // Key by repo + canonical full SHA so `main`/`HEAD`/short SHAs never return stale or cross-repo cache entries.
+    const cacheKey = `${repo}:${data.sha}`;
+    coaching = dao.getCoaching(cacheKey);
     if (!coaching) {
       try {
         coaching = await generateCoaching(config.anthropicApiKey, {
-          sha,
+          sha: data.sha,
           repo,
           message: data.message,
           diff: data.diff,
         });
-        dao.putCoaching(sha, repo, coaching);
+        dao.putCoaching(cacheKey, repo, coaching);
       } catch (e) {
         // Coaching is best-effort; failure shouldn't break show.
         console.error("coaching failed:", (e as Error).message);

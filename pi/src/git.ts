@@ -78,12 +78,17 @@ export const git = {
         await run(["git", "clone", bare, work]);
         await run(["git", "config", "user.name", "chong-pi"], { cwd: work });
         await run(["git", "config", "user.email", "chong-pi@local"], { cwd: work });
-        // Seed an empty initial commit so `main` exists on both bare and work.
+        // Seed an empty initial commit ONLY when the bare repo has no commits yet.
+        let hasCommits = false;
         try {
+          await run(["git", "rev-parse", "--verify", "HEAD"], { cwd: work });
+          hasCommits = true;
+        } catch {
+          hasCommits = false;
+        }
+        if (!hasCommits) {
           await run(["git", "commit", "--allow-empty", "-m", "init"], { cwd: work });
           await run(["git", "push", "origin", "main"], { cwd: work });
-        } catch {
-          // Repo already had commits (e.g., re-init scenario).
         }
       }
     });
@@ -93,19 +98,41 @@ export const git = {
   async squashMerge(
     repo: string,
     branch: string,
-    opts: { title: string; author: string; email: string },
+    opts: { title: string; author: string; email: string; expectedSha?: string },
   ): Promise<string> {
     assertValidRepoName(repo);
     return withRepoLock(repo, async () => {
       const work = workPath(repo);
+      const resetClean = async () => {
+        await run(["git", "reset", "--hard", "HEAD"], { cwd: work }).catch(() => {});
+        await run(["git", "clean", "-fd"], { cwd: work }).catch(() => {});
+      };
+      // Clear any leftover unmerged index from a prior conflicted squash before checking out main.
+      await resetClean();
       await run(["git", "fetch", "origin", "--prune"], { cwd: work });
-      await run(["git", "checkout", "main"], { cwd: work });
-      await run(["git", "reset", "--hard", "origin/main"], { cwd: work });
-      await run(["git", "merge", "--squash", `origin/${branch}`], { cwd: work });
-      await run(["git", "commit", "-m", opts.title, "--author", `${opts.author} <${opts.email}>`], {
-        cwd: work,
-      });
-      await run(["git", "push", "origin", "main"], { cwd: work });
+      await run(["git", "checkout", "-f", "-B", "main", "origin/main"], { cwd: work });
+      await run(["git", "clean", "-fd"], { cwd: work });
+      if (opts.expectedSha) {
+        const remoteSha = await run(["git", "rev-parse", `refs/remotes/origin/${branch}`], {
+          cwd: work,
+        });
+        if (remoteSha.toLowerCase() !== opts.expectedSha.toLowerCase()) {
+          throw new Error(
+            `branch ${branch} tip (${remoteSha.slice(0, 7)}) does not match uploaded sha (${opts.expectedSha.slice(0, 7)})`,
+          );
+        }
+      }
+      try {
+        await run(["git", "merge", "--squash", `origin/${branch}`], { cwd: work });
+        await run(
+          ["git", "commit", "-m", opts.title, "--author", `${opts.author} <${opts.email}>`],
+          { cwd: work },
+        );
+        await run(["git", "push", "origin", "main"], { cwd: work });
+      } catch (err) {
+        await resetClean();
+        throw err;
+      }
       try {
         await run(["git", "push", "origin", "--delete", branch], { cwd: work });
       } catch {
@@ -119,27 +146,34 @@ export const git = {
     repo: string,
     opts: { limit?: number; author?: string } = {},
   ): Promise<Array<{ sha: string; author: string; email: string; date: string; subject: string }>> {
-    const work = workPath(repo);
+    assertValidRepoName(repo);
+    const bare = bareRepoPath(repo);
+    if (!existsSync(bare)) return [];
+    const limit = Math.min(200, Math.max(1, Math.floor(opts.limit ?? 50)));
     const args = [
       "git",
       "log",
-      `--max-count=${opts.limit ?? 50}`,
+      `--max-count=${limit}`,
       "--pretty=format:%H%x09%an%x09%ae%x09%aI%x09%s",
     ];
     if (opts.author) args.push(`--author=${opts.author}`);
     args.push("main");
-    const out = await run(args, { cwd: work });
+    const out = await run(args, { cwd: bare });
     return out
       .split("\n")
       .filter(Boolean)
       .map((line) => {
-        const parts = line.split("\t");
+        const tabIdx: number[] = [];
+        for (let i = 0; i < line.length && tabIdx.length < 4; i++) {
+          if (line[i] === "\t") tabIdx.push(i);
+        }
+        const [a, b, c, d] = tabIdx;
         return {
-          sha: parts[0] ?? "",
-          author: parts[1] ?? "",
-          email: parts[2] ?? "",
-          date: parts[3] ?? "",
-          subject: parts[4] ?? "",
+          sha: a !== undefined ? line.slice(0, a) : "",
+          author: a !== undefined && b !== undefined ? line.slice(a + 1, b) : "",
+          email: b !== undefined && c !== undefined ? line.slice(b + 1, c) : "",
+          date: c !== undefined && d !== undefined ? line.slice(c + 1, d) : "",
+          subject: d !== undefined ? line.slice(d + 1) : "",
         };
       });
   },
@@ -155,13 +189,17 @@ export const git = {
     message: string;
     diff: string;
   }> {
+    assertValidRepoName(repo);
     if (!/^[0-9a-f]{4,64}$/i.test(sha) && sha !== "HEAD" && sha !== "main") {
       throw new Error(`invalid commit sha: ${sha}`);
     }
-    const work = workPath(repo);
+    const bare = bareRepoPath(repo);
+    if (!existsSync(bare)) {
+      throw new Error(`repo not found: ${repo}`);
+    }
     const meta = await run(
       ["git", "show", "--no-patch", "--pretty=format:%H%x09%an%x09%ae%x09%aI%x09%B", sha, "--"],
-      { cwd: work },
+      { cwd: bare },
     );
     const tabIdx: number[] = [];
     for (let i = 0; i < meta.length && tabIdx.length < 4; i++) {
@@ -173,7 +211,7 @@ export const git = {
     const email = b !== undefined && c !== undefined ? meta.slice(b + 1, c) : "";
     const date = c !== undefined && d !== undefined ? meta.slice(c + 1, d) : "";
     const message = d !== undefined ? meta.slice(d + 1).trimEnd() : "";
-    const diff = await run(["git", "show", "--format=", sha, "--"], { cwd: work });
+    const diff = await run(["git", "show", "--format=", sha, "--"], { cwd: bare });
     return { sha: shaOut, author, email, date, message, diff };
   },
 };

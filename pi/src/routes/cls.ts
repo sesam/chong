@@ -8,7 +8,13 @@ export async function createCL(
   body: { title?: string; repo?: string },
 ): Promise<Response> {
   if (!body.title || !body.repo) return jsonErr(400, "title and repo required");
-  await git.ensureRepo(body.repo);
+  try {
+    await git.ensureRepo(body.repo);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (msg.startsWith("invalid repo name:")) return jsonErr(400, msg);
+    throw e;
+  }
 
   const id = dao.nextCLId();
   const idLower = id.toLowerCase().replace(/^cl-?/, "");
@@ -44,29 +50,41 @@ export function deleteCL(auth: AuthCtx, id: string): Response {
   const cl = dao.getCL(id);
   if (!cl) return jsonErr(404, "not found");
   if (cl.author !== auth.user) return jsonErr(403, "not your CL");
+  if (cl.status === "LIVE" || cl.status === "BUILDING") {
+    return jsonErr(409, `cannot abandon CL in ${cl.status} state`);
+  }
   dao.abandonCL(id);
   return Response.json({ ok: true });
 }
 
-export function uploadCL(
-  auth: AuthCtx,
-  id: string,
-  body: { sha?: string },
-): Response {
+export function uploadCL(auth: AuthCtx, id: string, body: { sha?: string }): Response {
   const cl = dao.getCL(id);
   if (!cl) return jsonErr(404, "not found");
   if (cl.author !== auth.user) return jsonErr(403, "not your CL");
-  if (!body.sha) return jsonErr(400, "sha required");
+  if (cl.status !== "DRAFT" && cl.status !== "BUILD_ERROR") {
+    return jsonErr(409, `cannot upload CL in ${cl.status} state`);
+  }
+  if (!body.sha || !/^[0-9a-f]{40}$/i.test(body.sha)) {
+    return jsonErr(400, "valid 40-char hex sha required");
+  }
   const sha = body.sha;
+  // Transition to BUILDING synchronously before returning the stream so concurrent uploads get 409.
+  dao.updateCL(cl.id, { status: "BUILDING", sha });
 
+  let closed = false;
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       const enc = new TextEncoder();
       const send = (event: string, data: string): void => {
-        controller.enqueue(enc.encode(`event: ${event}\ndata: ${data}\n\n`));
+        if (closed) return;
+        const lines = data.split(/\r?\n/).map((l) => `data: ${l}`);
+        try {
+          controller.enqueue(enc.encode(`event: ${event}\n${lines.join("\n")}\n\n`));
+        } catch {
+          closed = true;
+        }
       };
       try {
-        dao.updateCL(cl.id, { status: "BUILDING", sha });
         send("step", `received ${sha.slice(0, 7)} on ${cl.branch}`);
 
         send("step", "merging to main…");
@@ -74,16 +92,27 @@ export function uploadCL(
           title: cl.title,
           author: cl.author,
           email: cl.author.includes("@") ? cl.author : `${cl.author}@local`,
+          expectedSha: sha,
         });
         dao.updateCL(cl.id, { status: "LIVE", sha: newSha });
         send("done", `merged ${newSha.slice(0, 7)}`);
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
-        send("error", msg);
         dao.updateCL(cl.id, { status: "BUILD_ERROR" });
+        send("error", msg);
       } finally {
-        controller.close();
+        if (!closed) {
+          closed = true;
+          try {
+            controller.close();
+          } catch {
+            /* stream already closed/cancelled */
+          }
+        }
       }
+    },
+    cancel() {
+      closed = true;
     },
   });
 
