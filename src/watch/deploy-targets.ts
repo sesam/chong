@@ -94,17 +94,18 @@ export function validateTargets(raw: unknown): { targets: DeployTarget[]; errors
   const targets: DeployTarget[] = [];
   if (raw === undefined || raw === null) return { targets, errors };
   // Either `[{ name, ... }]` or `{ "<name>": { ... } }` (override map keyed by target name).
-  if (!Array.isArray(raw) && typeof raw === "object") {
-    raw = Object.entries(raw as Record<string, unknown>).map(([name, v]) => ({
-      ...(v && typeof v === "object" ? v : {}),
-      name,
-    }));
-  }
-  if (!Array.isArray(raw)) {
+  const normalized =
+    !Array.isArray(raw) && typeof raw === "object"
+      ? Object.entries(raw as Record<string, unknown>).map(([name, v]) => ({
+          ...(v && typeof v === "object" ? v : {}),
+          name,
+        }))
+      : raw;
+  if (!Array.isArray(normalized)) {
     return { targets, errors: ["targets must be an array or an object keyed by target name"] };
   }
   const seen = new Set<string>();
-  raw.forEach((t, i) => {
+  normalized.forEach((t, i) => {
     const o = t as Record<string, unknown> | null;
     const label = typeof o?.name === "string" ? `target "${o.name}"` : `targets[${i}]`;
     const fail = (why: string) => errors.push(`${label}: ${why}`);

@@ -152,7 +152,11 @@ describe("classifyRelease tiers", () => {
 
   test("small: vetted, same publisher, same shape", () => {
     const r = classifyRelease(
-      { version: "1.2.4", trust: vetted, shape: shape({ dist: { fileCount: 101, unpackedSize: 1_010_000 } }) },
+      {
+        version: "1.2.4",
+        trust: vetted,
+        shape: shape({ dist: { fileCount: 101, unpackedSize: 1_010_000 } }),
+      },
       { version: "1.2.3", trust: vetted, shape: shape() },
     );
     expect(r).toEqual({ tier: "small", reasons: [] });
@@ -167,14 +171,20 @@ describe("classifyRelease tiers", () => {
     expect(newDep.reasons.join()).toContain("new dependency: b");
 
     const grew = classifyRelease(
-      { version: "1.2.4", trust: vetted, shape: shape({ dist: { fileCount: 100, unpackedSize: 1_500_000 } }) },
+      {
+        version: "1.2.4",
+        trust: vetted,
+        shape: shape({ dist: { fileCount: 100, unpackedSize: 1_500_000 } }),
+      },
       { version: "1.2.3", trust: vetted, shape: shape() },
     );
     expect(grew.tier).toBe("normal");
   });
 
   test("normal when the installed version is unknown", () => {
-    expect(classifyRelease({ version: "1.2.4", trust: vetted, shape: shape() }, null).tier).toBe("normal");
+    expect(classifyRelease({ version: "1.2.4", trust: vetted, shape: shape() }, null).tier).toBe(
+      "normal",
+    );
   });
 
   test("untrusted: no provenance, provenance lost, publisher change, install script", () => {
@@ -207,15 +217,29 @@ describe("classifyRelease tiers", () => {
     const untrusted = { tier: "untrusted" as const, reasons: ["no provenance"] };
     expect(decideAutoApplyUpdate(signedOnly, 71 * 60, policy, untrusted).allow).toBe(false);
     expect(decideAutoApplyUpdate(signedOnly, 72 * 60, policy, untrusted).allow).toBe(true);
-    expect(decideAutoApplyUpdate(vetted, 3 * 60, { minimumReleaseAge: 2880 }, small).allow).toBe(false);
+    expect(decideAutoApplyUpdate(vetted, 3 * 60, { minimumReleaseAge: 2880 }, small).allow).toBe(
+      false,
+    );
   });
 });
 
 describe("filterDepsByReleasePolicy uses the installed version", () => {
   test("small same-shape bump passes after 3h; one fetch covers both versions", async () => {
     let fetchCount = 0;
-    const gh = { name: "GitHub Actions", trustedPublisher: { id: "github", oidcConfigId: "cfg-1" } };
-    const v = { _npmUser: gh, dist: { attestations: { provenance: {} }, signatures: [{}], fileCount: 10, unpackedSize: 50_000 }, dependencies: {} };
+    const gh = {
+      name: "GitHub Actions",
+      trustedPublisher: { id: "github", oidcConfigId: "cfg-1" },
+    };
+    const v = {
+      _npmUser: gh,
+      dist: {
+        attestations: { provenance: {} },
+        signatures: [{}],
+        fileCount: 10,
+        unpackedSize: 50_000,
+      },
+      dependencies: {},
+    };
     spyOn(globalThis, "fetch").mockImplementation((async () => {
       fetchCount += 1;
       return new Response(
@@ -230,7 +254,12 @@ describe("filterDepsByReleasePolicy uses the installed version", () => {
       );
     }) as unknown as typeof fetch);
 
-    const r = await filterDepsByReleasePolicy(["pkg@2.0.1"], { minimumReleaseAge: 180 }, new Set(), { pkg: "2.0.0" });
+    const r = await filterDepsByReleasePolicy(
+      ["pkg@2.0.1"],
+      { minimumReleaseAge: 180 },
+      new Set(),
+      { pkg: "2.0.0" },
+    );
     expect(r.allowed).toEqual(["pkg@2.0.1"]);
     expect(fetchCount).toBe(1);
 

@@ -43,10 +43,16 @@ Options:
   --no-import-scan             disable the unresolved-import gate before stage deploy
   --no-agent                   disable mcpify-agent / cursor-agent for conflicts / i18n
   --no-auto-maintain           disable scheduled commit-producing maintain
+  --no-auto-inject             never auto-push/cherry-pick local head commits onto origin
+  --no-auto-fix                disable mutating post-commit & lint auto-fix pushes
+  --deploy-only                shorthand for --no-agent --no-auto-maintain --no-auto-inject --no-auto-fix
   --no-auto-rebase             never fast-forward / rebase the local head branch onto origin
   --no-auto-deploy-stage       disable local app-ci deploy cooldown (FRONTEND)
   --deploy-cooldown <seconds>  quiet window on origin/main before stage deploy (default 60)
-  --stage-deploy-cmd <cmd>     override deploy command (default: CI=true FORCE=1 DEPLOY_SKIP_INSTALL=1 DEPLOY_S3_TOOL=aws ./scripts/deploy-frontend.sh ci)
+  --stage-deploy-cmd <cmd>     override deploy command (default: CI=true FORCE=1 DEPLOY_SKIP_INSTALL=1 ./scripts/deploy-frontend.sh ci)
+  --headless                   run without TTY / alt-screen TUI (systemd / VM daemons)
+  --log-file <path>            override rotating watch log path (default under ~/.chong/logs/)
+  --deploy-aws-profile <name>  use a dedicated AWS profile for S3 markers & deploys
 ```
 
 **Trunk-based (single main/dev, no env branches):** separate long-lived `stage`/`prod`
@@ -79,7 +85,7 @@ machine-local state but **not** `config.json` — `.chong/` holds both, and a bl
 would mean every fresh clone silently lost the repo's deploy settings:
 
 ```gitignore
-.chong/
+.chong/*
 !.chong/config.json
 ```
 
@@ -230,7 +236,7 @@ object keyed by target name instead of an array):
 
 ```
 chong deploy --list                         # status (fresh/stale, deployed sha + source, claim) + command
-chong deploy <target> [--sha <sha>] [--yes] [--force-gate]
+chong deploy <target|stage|prod> [--sha <sha>] [--yes] [--force] [--force-gate] [--allow-old-chong]
 ```
 
 ### `chong shadow-work [<path>] [options]`

@@ -11,7 +11,7 @@ export const c = {
   bgNew: (s: string) => {
     if (!TTY) return s;
     const BG = "\x1b[48;5;22m";
-    return BG + s.replace(/\x1b\[0m/g, `\x1b[0m${BG}`) + "\x1b[0m";
+    return `${BG}${s.split("\x1b[0m").join(`\x1b[0m${BG}`)}\x1b[0m`;
   },
 };
 

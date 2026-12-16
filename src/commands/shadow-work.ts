@@ -134,7 +134,7 @@ async function runShadowFixes(
     log(c.dim("no changes"));
   }
   if (i18nFix.leftovers.length > 0) {
-    log(c.yellow(`  ⚠ leftover files (not committed):`));
+    log(c.yellow("  ⚠ leftover files (not committed):"));
     for (const f of i18nFix.leftovers) log(`    ${f}`);
   }
 

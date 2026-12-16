@@ -119,6 +119,7 @@ async function main(): Promise<void> {
       if (sub === "login") return await authLogin(rest.slice(1));
       console.error(c.red(`unknown auth subcommand: ${sub ?? "(none)"}`));
       process.exit(1);
+      return;
     }
     case "commit":
       return await cmdCommit(rest);

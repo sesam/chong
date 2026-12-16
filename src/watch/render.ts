@@ -431,8 +431,7 @@ export function render(p: Pipeline, ui: UIState): string {
   const promoteKeys = promoteParts.join("  ");
   out.push(
     c.dim(
-      `  ${promoteKeys}   [↑/↓] select  [space] details  [m] maintain  [f] fetch  [r] CI  [q] quit` +
-        (ui.worktreeOverride ? `  [o] take worktree (${ui.worktreeOverride})` : ""),
+      `  ${promoteKeys}   [↑/↓] select  [space] details  [m] maintain  [f] fetch  [r] CI  [q] quit${ui.worktreeOverride ? `  [o] take worktree (${ui.worktreeOverride})` : ""}`,
     ),
   );
 

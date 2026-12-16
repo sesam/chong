@@ -1,9 +1,4 @@
-export type CLStatus =
-  | "DRAFT"
-  | "BUILDING"
-  | "BUILD_ERROR"
-  | "LIVE"
-  | "ABANDONED";
+export type CLStatus = "DRAFT" | "BUILDING" | "BUILD_ERROR" | "LIVE" | "ABANDONED";
 
 export type CL = {
   id: string;

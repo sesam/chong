@@ -33,11 +33,11 @@ export const dao = {
   },
 
   getCL(id: string): CL | null {
-    return db.query<CL, [string]>(`SELECT * FROM cls WHERE id = ?`).get(id) ?? null;
+    return db.query<CL, [string]>("SELECT * FROM cls WHERE id = ?").get(id) ?? null;
   },
 
   getCLBySha(sha: string): CL | null {
-    return db.query<CL, [string]>(`SELECT * FROM cls WHERE sha = ?`).get(sha) ?? null;
+    return db.query<CL, [string]>("SELECT * FROM cls WHERE sha = ?").get(sha) ?? null;
   },
 
   listCLs(q: { author?: string; status?: string; repo?: string }): CL[] {
@@ -63,37 +63,30 @@ export const dao = {
     const keys = Object.keys(patch).filter((k) => k !== "id");
     if (keys.length === 0) return;
     const sets = `${keys.map((k) => `${k} = ?`).join(", ")}, updated_at = datetime('now')`;
-    const values = keys.map(
-      (k) => (patch as Record<string, unknown>)[k] as string | number | null,
-    );
+    const values = keys.map((k) => (patch as Record<string, unknown>)[k] as string | number | null);
     db.query(`UPDATE cls SET ${sets} WHERE id = ?`).run(...values, id);
   },
 
   abandonCL(id: string): void {
-    db.query(
-      `UPDATE cls SET status = 'ABANDONED', updated_at = datetime('now') WHERE id = ?`,
-    ).run(id);
+    db.query(`UPDATE cls SET status = 'ABANDONED', updated_at = datetime('now') WHERE id = ?`).run(
+      id,
+    );
   },
 
   getUserByToken(token: string): User | null {
     return (
-      db
-        .query<User, [string]>(`SELECT token, name, email FROM users WHERE token = ?`)
-        .get(token) ?? null
+      db.query<User, [string]>("SELECT token, name, email FROM users WHERE token = ?").get(token) ??
+      null
     );
   },
 
   insertUser(token: string, name: string, email: string | null): void {
-    db.query(`INSERT INTO users (token, name, email) VALUES (?, ?, ?)`).run(
-      token,
-      name,
-      email,
-    );
+    db.query("INSERT INTO users (token, name, email) VALUES (?, ?, ?)").run(token, name, email);
   },
 
   getCoaching(sha: string): string | null {
     const row = db
-      .query<{ content: string }, [string]>(`SELECT content FROM coaching WHERE sha = ?`)
+      .query<{ content: string }, [string]>("SELECT content FROM coaching WHERE sha = ?")
       .get(sha);
     return row?.content ?? null;
   },

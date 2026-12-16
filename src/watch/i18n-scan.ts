@@ -368,7 +368,7 @@ function scanJs(src: string, baseLine: number): Cand[] {
         KEY_POSITION.test(buf) || LOOKUP_KEY_POSITION.test(buf) || isBracketAccess(buf);
       const precededByPlus = /\+\s*$/.test(buf);
       let value = "";
-      let escape = false;
+      let hasEscape = false;
       i++; // past the opening quote
       while (i < n) {
         const cc = src[i];
@@ -378,13 +378,13 @@ function scanJs(src: string, baseLine: number): Cand[] {
             line++; // line-continuation: backslash before a real newline, contributes nothing
           } else if (e === "n") {
             value += "\n";
-            escape = true;
+            hasEscape = true;
           } else if (e === "t") {
             value += "\t";
-            escape = true;
+            hasEscape = true;
           } else if (e === "r") {
             value += "\r";
-            escape = true;
+            hasEscape = true;
           } else {
             value += e ?? "";
           }
@@ -454,7 +454,7 @@ function scanJs(src: string, baseLine: number): Cand[] {
           line: startLine,
           wrapped,
           kind: precededByPlus || followedByPlus ? "concat" : "hardcoded",
-          escape,
+          escape: hasEscape,
         });
       }
       buf = ")"; // a string is an operand: a following `/` is division, not regex

@@ -1853,7 +1853,7 @@ export async function runLocalProdDeploy(
     if (run.aborted) {
       return {
         action: "deferred",
-        message: `prod deploy aborted — claim stolen mid-upload`,
+        message: "prod deploy aborted — claim stolen mid-upload",
         sha,
       };
     }
@@ -2183,7 +2183,7 @@ export async function runLocalStageDeploy(
     if (run.aborted) {
       return {
         action: "deferred",
-        message: `stage deploy aborted — claim stolen mid-upload`,
+        message: "stage deploy aborted — claim stolen mid-upload",
         sha: tip,
       };
     }
