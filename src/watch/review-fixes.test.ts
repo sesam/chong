@@ -12,6 +12,7 @@ import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "../util";
 import { fenceUntrustedText, scrubbedAgentEnv } from "./agent";
+import { subjectRepeatsRecently } from "./checks";
 import {
   acquireDeployClaim,
   formatDeployClaim,
@@ -483,5 +484,33 @@ describe("atomic S3 conditional deploy claims (multi-user safety)", () => {
       serverAtMs: now - 5 * 60 * 1_000,
     };
     expect(isClaimStale(skewedStale, now)).toBe(true);
+  });
+});
+
+describe("subjectRepeatsRecently file-overlap oscillation guard", () => {
+  test("triggers only when a recent matching commit touched an overlapping file", async () => {
+    const dir = makeTmp("chong-fmt-loop-");
+    const run = (args: string[]) => {
+      const r = Bun.spawnSync(["git", ...args], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+      if (r.exitCode !== 0) throw new Error(r.stderr.toString());
+    };
+    run(["init", "-b", "main"]);
+    run(["config", "user.email", "test@example.com"]);
+    run(["config", "user.name", "Test"]);
+    writeFileSync(path.join(dir, "a.js"), "const a = 1;\n");
+    writeFileSync(path.join(dir, "b.js"), "const b = 1;\n");
+    run(["add", "a.js", "b.js"]);
+    run(["commit", "-m", "initial"]);
+
+    writeFileSync(path.join(dir, "a.js"), "const a = 2;\n");
+    run(["add", "a.js"]);
+    run(["commit", "-m", "FIX: code formatting"]);
+
+    // Unrelated file b.js must NOT trip the oscillation guard.
+    expect(await subjectRepeatsRecently(dir, "FIX: code formatting", ["b.js"])).toBe(false);
+    // Same file a.js DOES trip the oscillation guard.
+    expect(await subjectRepeatsRecently(dir, "FIX: code formatting", ["a.js"])).toBe(true);
+    // Without file list, still matches by subject.
+    expect(await subjectRepeatsRecently(dir, "FIX: code formatting")).toBe(true);
   });
 });

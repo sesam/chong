@@ -368,10 +368,34 @@ async function headSubject(cwd: string): Promise<string> {
  * instead of making forward progress — a plain "is HEAD already the fix?" check
  * misses that case because each oscillation *does* produce a real diff.
  */
-async function subjectRepeatsRecently(cwd: string, subject: string, n = 10): Promise<boolean> {
-  const r = await git(["log", `-${n}`, "--format=%s"], cwd);
-  if (!r.ok) return false;
-  return r.out.split("\n").includes(subject);
+/**
+ * True when a commit with this exact subject already appears among the last `n` commits in
+ * `cwd` — and, when `files` is provided, when at least one of those commits touched an
+ * overlapping file. Scoping `runFormatFix` to overlapping files prevents formatting file B
+ * shortly after file A from falsely tripping the durable oscillation blocker.
+ */
+export async function subjectRepeatsRecently(
+  cwd: string,
+  subject: string,
+  files?: string[],
+  n = 10,
+): Promise<boolean> {
+  const r = await git(["log", `-${n}`, "--format=%H\t%s"], cwd);
+  if (!r.ok || !r.out) return false;
+  const matchingShas: string[] = [];
+  for (const line of r.out.split("\n")) {
+    const tab = line.indexOf("\t");
+    if (tab < 0) continue;
+    if (line.slice(tab + 1) === subject) matchingShas.push(line.slice(0, tab));
+  }
+  if (matchingShas.length === 0) return false;
+  if (!files || files.length === 0) return true;
+  const wanted = new Set(files);
+  for (const sha of matchingShas) {
+    const touched = await commitFiles(cwd, sha);
+    if (touched.some((f) => wanted.has(f))) return true;
+  }
+  return false;
 }
 
 async function subjectCountRecently(cwd: string, subject: string, n = 10): Promise<number> {
@@ -1346,7 +1370,7 @@ export async function runFormatFix(
 
   if (toCommit.length === 0) return { committed: false, pushed: false, leftovers: [], error: null };
 
-  if (await subjectRepeatsRecently(shadowPath, FORMAT_FIX_SUBJECT)) {
+  if (await subjectRepeatsRecently(shadowPath, FORMAT_FIX_SUBJECT, toCommit)) {
     await setAutoFixBlocker(
       repoPath,
       branch,
