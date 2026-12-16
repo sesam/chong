@@ -22,7 +22,7 @@ import {
   runLocalStageDeploy,
   stageDeployedShaBucket,
 } from "../watch/stage-deploy";
-import { detectVcs, readAkkConfig } from "../watch/vcs";
+import { akkTrunkTip, detectVcs, sameSha } from "../watch/vcs";
 
 const USAGE =
   "usage: chong deploy <target> [--sha <sha>] [--yes] [--force] [--force-gate] [--allow-old-chong]\n       chong deploy --list";
@@ -85,7 +85,7 @@ async function cmdLaneDeploy(
   if (!isAkk) await repo.fetch(repoPath, remote, [mainBranch]);
 
   const remoteTip = isAkk
-    ? (readAkkConfig(repoPath)?.base ?? null)
+    ? (await akkTrunkTip(repoPath)).sha || null
     : await revParse(repoPath, `${remote}/${mainBranch}`);
   const sha =
     typeof flags.sha === "string"
@@ -107,7 +107,7 @@ async function cmdLaneDeploy(
       const liveSha = live.commit;
       const status = !liveSha
         ? c.yellow("unknown (no marker)")
-        : liveSha.toLowerCase() === sha.toLowerCase()
+        : sameSha(liveSha, sha)
           ? c.green(`fresh (${liveSha.slice(0, 7)})`)
           : c.yellow(`stale (live ${liveSha.slice(0, 7)} → ${sha.slice(0, 7)})`);
       console.log(`${lane.label.padEnd(28)} ${status}`);
@@ -150,6 +150,7 @@ async function cmdLaneDeploy(
   }
 
   const force = flags.force === true || flags["force-gate"] === true;
+  const forceGate = flags["force-gate"] === true;
   if (flags.yes !== true) {
     const ok = await confirm(
       c.yellow(
@@ -177,6 +178,8 @@ async function cmdLaneDeploy(
       : await runLocalStageDeploy(repoPath, remote, mainBranch, "stage", lane.cmd, {
           agent: false,
           importScan: true,
+          force,
+          forceGate,
           processId,
           onProgress,
         });
@@ -197,8 +200,16 @@ async function cmdLaneDeploy(
  */
 export async function cmdDeploy(argv: string[]): Promise<void> {
   const { positional, flags } = parseArgs(argv);
+  if (flags.help === true || flags.h === true) {
+    console.log(USAGE);
+    return;
+  }
   const vcs = detectVcs(process.cwd());
   const isAkk = vcs?.kind === "akk";
+  if (!isAkk && !(await repo.isGitRepo(process.cwd()))) {
+    console.error(c.red(`✗ ${process.cwd()} is not a git or akk repository`));
+    process.exit(1);
+  }
   const repoPath = isAkk && vcs ? vcs.root : await repo.topLevel(process.cwd());
   const remote = typeof flags.remote === "string" ? flags.remote : "origin";
   const mainBranch = typeof flags.branch === "string" ? flags.branch : isAkk ? "trunk" : "main";
@@ -223,7 +234,7 @@ export async function cmdDeploy(argv: string[]): Promise<void> {
         ? flags.sha
         : await revParse(repoPath, flags.sha)
       : isAkk
-        ? (readAkkConfig(repoPath)?.base ?? null)
+        ? (await akkTrunkTip(repoPath)).sha || null
         : await revParse(repoPath, `${remote}/${mainBranch}`);
   if (!sha) {
     console.error(c.red("✗ could not resolve the SHA to deploy"));
@@ -275,6 +286,7 @@ export async function cmdDeploy(argv: string[]): Promise<void> {
   }
 
   const res = await runTargetDeploy(repoPath, remote, mainBranch, sha, target, {
+    force: flags.force === true,
     forceGate: flags["force-gate"] === true,
     gate: defaultGateDeps(repoPath, (m) => console.log(c.dim(`  ${m}`))),
     onProgress: (m) => console.log(c.dim(`  ${m}`)),

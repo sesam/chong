@@ -3,38 +3,56 @@ import { readState } from "../state";
 import { c } from "../util";
 
 export async function cmdStatus(_argv: string[]): Promise<void> {
-  const state = await readState();
-  const localIds = Object.keys(state.cls);
+  let state: Awaited<ReturnType<typeof readState>> = { cls: {} };
+  try {
+    state = await readState();
+  } catch {
+    // Outside a git repo — still show open remote CLs.
+  }
+  const localIds = new Set(Object.keys(state.cls));
 
-  if (localIds.length === 0) {
-    let remote: Awaited<ReturnType<typeof api.listCLs>> = [];
-    try {
-      remote = await api.listCLs({});
-    } catch (e) {
-      console.error(c.red(`✗ ${(e as Error).message}`));
+  let remoteOpen: Awaited<ReturnType<typeof api.listCLs>> = [];
+  let remoteErr: string | null = null;
+  try {
+    const all = await api.listCLs({});
+    remoteOpen = all.filter((cl) => cl.status !== "LIVE" && cl.status !== "ABANDONED");
+  } catch (e) {
+    remoteErr = (e as Error).message;
+  }
+
+  if (localIds.size === 0) {
+    if (remoteErr) {
+      console.error(c.red(`✗ ${remoteErr}`));
       process.exit(1);
     }
-    if (remote.length === 0) {
+    if (remoteOpen.length === 0) {
       console.log(c.dim("no open chongs"));
       return;
     }
-    for (const cl of remote) {
+    for (const cl of remoteOpen) {
       console.log(`  ${c.bold(cl.id)}  ${pad(cl.status, 12)}  ${cl.title}`);
     }
     return;
   }
 
+  const remoteById = new Map(remoteOpen.map((cl) => [cl.id, cl]));
   for (const id of localIds) {
     const local = state.cls[id];
-    let status = "?";
-    try {
-      const remote = await api.getCL(id);
-      status = remote.status;
-    } catch {
-      status = "OFFLINE";
+    let status = remoteById.get(id)?.status ?? "?";
+    if (status === "?") {
+      try {
+        const remote = await api.getCL(id);
+        status = remote.status;
+      } catch {
+        status = "OFFLINE";
+      }
     }
     console.log(`  ${c.bold(id)}  ${pad(status, 12)}  ${local.title}`);
     console.log(c.dim(`         ${local.worktree}`));
+  }
+  for (const cl of remoteOpen) {
+    if (localIds.has(cl.id)) continue;
+    console.log(`  ${c.bold(cl.id)}  ${pad(cl.status, 12)}  ${cl.title}  ${c.dim("(remote)")}`);
   }
 }
 

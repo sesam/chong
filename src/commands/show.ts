@@ -6,7 +6,7 @@ export async function cmdShow(argv: string[]): Promise<void> {
   const { positional, flags } = parseArgs(argv);
   let sha = positional[0];
 
-  const repo = (flags.repo as string | undefined) ?? (await defaultRepo());
+  const repo = typeof flags.repo === "string" ? flags.repo : await defaultRepo();
   if (!repo) {
     console.error(
       c.red(

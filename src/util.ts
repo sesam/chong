@@ -36,7 +36,9 @@ export type Args = {
  */
 const BOOLEAN_FLAGS = new Set([
   "all",
+  "allow-old-chong",
   "fix",
+  "force",
   "force-gate",
   "h",
   "headless",
@@ -52,6 +54,15 @@ export function parseArgs(argv: string[]): Args {
   const flags: Record<string, string | boolean> = {};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
+    if (a === "--") {
+      positional.push(...argv.slice(i + 1));
+      break;
+    }
+    if (a === "-h") {
+      flags.h = true;
+      flags.help = true;
+      continue;
+    }
     if (a.startsWith("--")) {
       const eq = a.indexOf("=");
       if (eq > 2) {

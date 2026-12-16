@@ -18,8 +18,9 @@ try {
   // not JSON / nothing to inspect
 }
 
-const touchesIndex = /\bgit\s+(add|rm|reset|commit|stash)\b/.test(cmd);
-const usesChong = /\bchong\b/.test(cmd);
+const touchesIndex =
+  /\bgit(?:\s+(?:-[Cc]\s+\S+|--[a-z-]+(?:=\S+)?))*\s+(add|rm|reset|commit|stash)\b/.test(cmd);
+const usesChong = /(?:^|[;&|\n]\s*)(?:\S*\/)?chong\s+commit\b/.test(cmd);
 
 if (touchesIndex && !usesChong) {
   const context = [

@@ -26,8 +26,11 @@ export async function cmdShadowWork(argv: string[]): Promise<void> {
   const remote = typeof flags.remote === "string" ? flags.remote : "origin";
   const formatCmd = typeof flags["format-cmd"] === "string" ? flags["format-cmd"] : "pnpm format";
 
-  // Resolve the head branch (first of the standard pipeline branches that exists)
+  // Resolve the head branch (first of the standard pipeline branches that exists) and fetch first
+  // so we never check a stale local remote-tracking ref.
   const candidates = ["main", "master"];
+  const fetchErr = await repo.fetch(repoPath, remote, candidates);
+  if (fetchErr) console.error(c.yellow(`⚠ git fetch warning: ${fetchErr}`));
   const branches = await repo.existingRemoteBranches(repoPath, remote, candidates);
   const headBranch = branches[0];
   if (!headBranch) throw new Error(`could not find ${candidates.join(" or ")} on ${remote}`);
@@ -72,20 +75,22 @@ export async function cmdShadowWork(argv: string[]): Promise<void> {
   const shadowPath = shadowPathFor(repoPath);
   const claim = acquireWorktreeClaim(shadowPath, processId);
   if (!claim.ok) {
-    log("");
-    log(c.red(`✗ main-shadow is claimed by ${formatWorktreeHolder(claim.claim)}`));
-    log(
+    console.error("");
+    console.error(c.red(`✗ main-shadow is claimed by ${formatWorktreeHolder(claim.claim)}`));
+    console.error(
       c.dim(
         "  That process (most likely a `chong watch`) may be mid-deploy or mid-agent-edit\n" +
           "  in the shared worktree. shadow-work will not reset a worktree it does not own.\n" +
           "  Wait for it to finish, stop it, or use that watch's [o] override.",
       ),
     );
+    process.exitCode = 1;
     return;
   }
 
   try {
-    await runShadowFixes(repoPath, ref, tip, remote, headBranch, formatCmd, processId);
+    const ok = await runShadowFixes(repoPath, ref, tip, remote, headBranch, formatCmd, processId);
+    if (!ok) process.exitCode = 1;
   } finally {
     // Best effort: a Ctrl-C that kills us outright leaves the claim behind, and the
     // stale window (20m) is what clears it. That is the same bargain `chong watch` makes.
@@ -102,13 +107,14 @@ async function runShadowFixes(
   headBranch: string,
   formatCmd: string,
   processId: string,
-): Promise<void> {
+): Promise<boolean> {
+  let ok = true;
   // Set up shadow worktree
   process.stdout.write("  shadow setup… ");
   const shadow = await ensureShadow(repoPath, ref, { processId });
   if (shadow.error) {
-    log(c.red(`✗ ${shadow.error}`));
-    return;
+    console.error(c.red(`✗ ${shadow.error}`));
+    return false;
   }
   log(c.dim(`${shadow.shadowPath}`));
   for (const w of shadow.warnings ?? []) log(c.yellow(`  ⚠ ${w}`));
@@ -117,11 +123,13 @@ async function runShadowFixes(
   process.stdout.write("  pnpm i18n… ");
   const i18nFix = await runI18nFix(repoPath, shadow.shadowPath, remote, headBranch);
   if (i18nFix.error) {
-    log(c.red(`✗ ${i18nFix.error}`));
+    console.error(c.red(`✗ ${i18nFix.error}`));
+    ok = false;
   } else if (i18nFix.committed && i18nFix.pushed) {
     log(c.green(`✓ committed + pushed to ${headBranch}`));
   } else if (i18nFix.committed) {
-    log(c.yellow("committed but push failed"));
+    console.error(c.yellow("committed but push failed"));
+    ok = false;
   } else {
     log(c.dim("no changes"));
   }
@@ -141,15 +149,18 @@ async function runShadowFixes(
     headBranch,
   );
   if (fmtFix.error) {
-    log(c.red(`✗ ${fmtFix.error}`));
+    console.error(c.red(`✗ ${fmtFix.error}`));
+    ok = false;
   } else if (fmtFix.committed && fmtFix.pushed) {
     log(c.green(`✓ committed + pushed to ${headBranch}`));
   } else if (fmtFix.committed) {
-    log(c.yellow("committed but push failed"));
+    console.error(c.yellow("committed but push failed"));
+    ok = false;
   } else {
     log(c.dim("no changes"));
   }
 
   log("");
   log(c.dim("done."));
+  return ok;
 }

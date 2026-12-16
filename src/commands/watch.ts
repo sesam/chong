@@ -5,11 +5,12 @@ import type { WatchConfig } from "../watch/model";
 import { repo } from "../watch/repo";
 import { detectRepoProfile } from "../watch/repo-profile";
 import { setDeployAwsProfile } from "../watch/runtime";
-import { loadRepoDeployConfig } from "../watch/stage-deploy";
 import {
   DEFAULT_DEPLOY_COOLDOWN_SEC,
+  configuredStageDeployCmd,
   ensureChongIgnored,
   hasFrontendStageDeployScript,
+  loadRepoDeployConfig,
   prodDeployedShaBucket,
 } from "../watch/stage-deploy";
 import { detectVcs } from "../watch/vcs";
@@ -96,7 +97,10 @@ export async function cmdWatch(argv: string[]): Promise<void> {
     typeof flags["stage-deploy-cmd"] === "string" ? flags["stage-deploy-cmd"] : "";
 
   const effectiveAutoDeploy =
-    autoDeployStage && (stageDeployCmd.trim() !== "" || hasFrontendStageDeployScript(repoPath));
+    autoDeployStage &&
+    (stageDeployCmd.trim() !== "" ||
+      Boolean(configuredStageDeployCmd(repoPath)) ||
+      hasFrontendStageDeployScript(repoPath));
 
   // Trunk-based `--branches main` (or `dev`): re-attach virtual deploy lanes when this
   // repo actually deploys. The lanes are marker-driven; no remote stage/prod required.

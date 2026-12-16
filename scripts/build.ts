@@ -12,7 +12,7 @@ const stampTime = new Date().toISOString();
 
 const build = Bun.spawnSync(
   [
-    "bun",
+    process.execPath,
     "build",
     "--compile",
     "--target=bun",

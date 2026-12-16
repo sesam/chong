@@ -16,6 +16,17 @@ export async function cmdUpload(_argv: string[]): Promise<void> {
   const entry = state.cls[id];
   const wtAbs = await worktreeAbsPath(entry);
 
+  // Refuse to upload with uncommitted edits — cleanup force-removes the worktree on LIVE.
+  const dirty = await git.workingChanges(wtAbs);
+  if (dirty.length > 0) {
+    console.error(
+      c.red(
+        `✗ worktree has ${dirty.length} uncommitted change(s) (${dirty.slice(0, 3).join(", ")}${dirty.length > 3 ? ", …" : ""}) — commit or discard them before uploading`,
+      ),
+    );
+    process.exit(1);
+  }
+
   console.log(c.bold(`${id}  ${entry.title}  →  ${entry.repo}`));
   console.log("");
 
@@ -27,7 +38,10 @@ export async function cmdUpload(_argv: string[]): Promise<void> {
   if (formatted.length > 0) {
     for (const f of formatted) console.log(c.dim(`    fixed: ${f}`));
     await git.add(formatted, wtAbs);
-    await git.commit("style: prettier auto-format [chong]", wtAbs);
+    await git.commit("style: prettier auto-format [chong]", wtAbs, {
+      noVerify: true,
+      paths: formatted,
+    });
     console.log(
       c.green(`  ✓ formatted ${formatted.length} file${formatted.length === 1 ? "" : "s"}`),
     );

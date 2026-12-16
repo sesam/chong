@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { api } from "../api";
 import { git } from "../git";
 import { defaultRepo } from "../repo";
@@ -13,7 +13,7 @@ export async function cmdNew(argv: string[]): Promise<void> {
     process.exit(1);
   }
 
-  const repo = (flags.repo as string | undefined) ?? (await defaultRepo());
+  const repo = typeof flags.repo === "string" ? flags.repo : await defaultRepo();
   if (!repo) {
     console.error(
       c.red(
@@ -23,16 +23,24 @@ export async function cmdNew(argv: string[]): Promise<void> {
     process.exit(1);
   }
 
+  // Verify we are inside a git repo and fetch BEFORE creating the server CL so local failures
+  // never leave an orphaned CL on the server.
+  const main = await git.mainWorktree();
+  await git.fetch();
+
   const cl = await api.createCL({ title, repo });
 
   const slug = slugify(title);
   const idLower = cl.id.toLowerCase().replace(/^cl-?/, "");
   const wtRel = join(".chong", "wt", `${idLower}-${slug}`);
-  const main = await git.mainWorktree();
   const wtAbs = join(main, wtRel);
 
-  await git.fetch();
-  await git.worktreeAdd(wtAbs, cl.branch, "origin/main");
+  try {
+    await git.worktreeAdd(wtAbs, cl.branch, "origin/main");
+  } catch (err) {
+    await api.abandonCL(cl.id).catch(() => {});
+    throw err;
+  }
 
   const state = await readState();
   state.cls[cl.id] = {
@@ -45,9 +53,10 @@ export async function cmdNew(argv: string[]): Promise<void> {
   };
   await writeState(state);
 
+  const cdTarget = relative(process.cwd(), wtAbs) || ".";
   console.log(c.green(`✓ ${cl.id}  ${title}`));
   console.log(c.dim(`  repo:    ${repo}`));
   console.log(c.dim(`  branch:  ${cl.branch}`));
   console.log("");
-  console.log(`  cd ${wtRel}`);
+  console.log(`  cd ${cdTarget}`);
 }

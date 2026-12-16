@@ -16,12 +16,19 @@ export async function defaultRepo(): Promise<string> {
 
   try {
     const url = await git.remoteUrl();
+    let repoPath = "";
     if (url.startsWith("http://") || url.startsWith("https://")) {
-      return url.replace(/^https?:\/\/[^/]+\//, "").replace(/\.git$/, "");
+      repoPath = url.replace(/^https?:\/\/[^/]+\//, "").replace(/\.git$/, "");
+    } else if (url.startsWith("ssh://")) {
+      repoPath = url.replace(/^ssh:\/\/[^/]+\//, "").replace(/\.git$/, "");
+    } else if (url.startsWith("git@")) {
+      repoPath = url.replace(/^git@[^:]+:/, "").replace(/\.git$/, "");
     }
-    if (url.startsWith("git@")) {
-      return url.replace(/^git@[^:]+:/, "").replace(/\.git$/, "");
+    // Strip chong-pi's `/repos/<name>.git` prefix so `defaultRepo()` matches its repo grammar.
+    if (repoPath.startsWith("repos/") && !repoPath.slice("repos/".length).includes("/")) {
+      return repoPath.slice("repos/".length);
     }
+    return repoPath;
   } catch {
     // no remote
   }

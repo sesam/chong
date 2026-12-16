@@ -15,16 +15,23 @@ export async function cmdAbandon(argv: string[]): Promise<void> {
     id = found;
   }
 
-  const state = await readState();
-  const entry = state.cls[id];
+  let state: Awaited<ReturnType<typeof readState>> | null = null;
+  try {
+    state = await readState();
+  } catch {
+    // Allow abandoning a remote CL by ID even when run outside a git repo.
+  }
+  const entry = state?.cls[id];
 
+  let serverOk = true;
   try {
     await api.abandonCL(id);
   } catch (e) {
+    serverOk = false;
     console.warn(c.yellow(`  (server abandon failed: ${(e as Error).message})`));
   }
 
-  if (entry) {
+  if (entry && state) {
     const main = await git.mainWorktree();
     process.chdir(main);
     const wtAbs = await worktreeAbsPath(entry);
@@ -36,6 +43,9 @@ export async function cmdAbandon(argv: string[]): Promise<void> {
     await git.branchDelete(entry.branch);
     delete state.cls[id];
     await writeState(state);
+  } else if (!serverOk) {
+    console.error(c.red(`✗ could not abandon ${id} (server failed and no local worktree found)`));
+    process.exit(1);
   }
 
   console.log(c.yellow(`abandoned ${id}`));

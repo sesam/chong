@@ -20,7 +20,9 @@ ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT" || exit 0
 
 echo "post-commit: rebuilding chong…"
-if "$BUN" run build >/dev/null 2>&1; then
+PATH="$(dirname "$BUN"):$PATH"
+export PATH
+if "$BUN" scripts/build.ts >/dev/null 2>&1; then
   echo "post-commit: chong rebuilt → ./chong"
 else
   echo "post-commit: chong rebuild FAILED (run 'bun run build' to see why)" >&2
