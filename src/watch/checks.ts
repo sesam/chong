@@ -1,5 +1,14 @@
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import {
@@ -413,6 +422,84 @@ const CODE_STYLE_ESCALATE_AT = 4;
  * itself (nothing to accidentally commit) — under `~/.chong/state/`, alongside the
  * shadow-worktree cache in `~/.chong/worktrees/`.
  */
+/** Hold-off window after any formatting trouble (oscillation, error, push failure): 1 hour. */
+export const FORMAT_HOLDOFF_MS = 60 * 60 * 1_000;
+
+/**
+ * Per-repo+branch hold-off semaphore file inside the repo's gitignored/`.ignore`-ignored
+ * `.chong/tmp/` directory (Windows-safe filename: no slashes or colons).
+ */
+export function formatHoldoffPath(repoPath: string, branch: string): string {
+  const safeBranch = branch.replace(/[^a-zA-Z0-9._-]/g, "_") || "main";
+  return path.join(repoPath, ".chong", "tmp", `format-holdoff-${safeBranch}.json`);
+}
+
+export type FormatHoldoff = {
+  until: number;
+  remainingMs: number;
+  reason: string;
+};
+
+/**
+ * Read active formatting hold-off semaphore; returns null (and cleans up the file) once the
+ * 1-hour cooldown has expired so formatting self-heals automatically without manual intervention.
+ */
+export function readFormatHoldoff(
+  repoPath: string,
+  branch: string,
+  nowMs = Date.now(),
+): FormatHoldoff | null {
+  const p = formatHoldoffPath(repoPath, branch);
+  if (!existsSync(p)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(p, "utf8")) as { until?: unknown; reason?: unknown };
+    const until = typeof parsed.until === "number" ? parsed.until : 0;
+    if (!Number.isFinite(until) || nowMs >= until) {
+      try {
+        unlinkSync(p);
+      } catch {
+        /* ignore */
+      }
+      return null;
+    }
+    return {
+      until,
+      remainingMs: until - nowMs,
+      reason:
+        typeof parsed.reason === "string" && parsed.reason ? parsed.reason : "format hold-off",
+    };
+  } catch {
+    try {
+      unlinkSync(p);
+    } catch {
+      /* ignore */
+    }
+    return null;
+  }
+}
+
+/** Write a local-disk hold-off semaphore under `<repo>/.chong/tmp/` for `holdoffMs` (default 1h). */
+export function setFormatHoldoff(
+  repoPath: string,
+  branch: string,
+  reason: string,
+  holdoffMs = FORMAT_HOLDOFF_MS,
+  nowMs = Date.now(),
+): void {
+  const p = formatHoldoffPath(repoPath, branch);
+  try {
+    mkdirSync(path.dirname(p), { recursive: true });
+    const until = nowMs + holdoffMs;
+    writeFileSync(
+      p,
+      `${JSON.stringify({ until, untilIso: new Date(until).toISOString(), reason }, null, 2)}\n`,
+      "utf8",
+    );
+  } catch {
+    /* best effort — never let hold-off bookkeeping disrupt watch/deploy */
+  }
+}
+
 function autoFixBlockerPath(repoPath: string, branch: string, kind: string): string {
   const base = path.basename(repoPath);
   const hash = createHash("sha1").update(repoPath).digest("hex").slice(0, 8);
@@ -438,20 +525,6 @@ async function autoFixBlockReason(
   } catch {
     return "blocked";
   }
-}
-
-async function setAutoFixBlocker(
-  repoPath: string,
-  branch: string,
-  kind: string,
-  reason: string,
-): Promise<void> {
-  const p = autoFixBlockerPath(repoPath, branch, kind);
-  mkdirSync(path.dirname(p), { recursive: true });
-  await Bun.write(
-    p,
-    `${new Date().toISOString()} ${reason}\nDelete this file once the underlying cause is fixed to re-enable auto-fix.\n`,
-  );
 }
 
 export type ShadowInfo = {
@@ -1341,6 +1414,9 @@ export async function runFormatFix(
   remote: string,
   branch: string,
 ): Promise<FixResult> {
+  if (readFormatHoldoff(repoPath, branch)) {
+    return { committed: false, pushed: false, leftovers: [], error: null, blocked: true };
+  }
   const blockReason = await autoFixBlockReason(repoPath, branch, "format");
   if (blockReason) {
     return { committed: false, pushed: false, leftovers: [], error: null, blocked: true };
@@ -1353,11 +1429,23 @@ export async function runFormatFix(
   // Snapshot any pre-existing dirty files (e.g. unfixed i18n leftovers) so runFormatFix
   // never sweeps rejected edits from an earlier step into `FIX: code formatting`.
   const dirtyBefore = new Set(await statusPaths(shadowPath));
-  await sh(splitArgv(formatCmd), shadowPath);
-  // Ignore exit code — formatters exit 1 when they modify files
+  const fmtR = await sh(splitArgv(formatCmd), shadowPath);
 
   const modified = await statusPaths(shadowPath);
-  if (modified.length === 0) return { committed: false, pushed: false, leftovers: [], error: null };
+  if (modified.length === 0) {
+    if (!fmtR.ok) {
+      const detail = (fmtR.err || fmtR.out || "formatter exited non-zero").trim().slice(0, 160);
+      setFormatHoldoff(repoPath, branch, `formatter failed: ${detail}`);
+      return {
+        committed: false,
+        pushed: false,
+        leftovers: [],
+        error: `formatter failed (holding off 1h): ${detail}`,
+        blocked: true,
+      };
+    }
+    return { committed: false, pushed: false, leftovers: [], error: null };
+  }
 
   const toCommit = files.filter((f) => modified.includes(f) && !dirtyBefore.has(f));
   const toRevert = modified.filter((f) => !toCommit.includes(f));
@@ -1370,20 +1458,32 @@ export async function runFormatFix(
 
   if (toCommit.length === 0) return { committed: false, pushed: false, leftovers: [], error: null };
 
+  const unexpectedNew = await unexpectedUntracked(shadowPath, toCommit);
+  if (unexpectedNew.length > 0) {
+    await resetShadowDirty(shadowPath);
+    const reason = `unexpected untracked file(s): ${unexpectedNew.slice(0, 3).join(", ")}`;
+    setFormatHoldoff(repoPath, branch, reason);
+    return {
+      committed: false,
+      pushed: false,
+      leftovers: unexpectedNew,
+      error: `${reason} — holding off 1h`,
+      blocked: true,
+    };
+  }
+
   if (await subjectRepeatsRecently(shadowPath, FORMAT_FIX_SUBJECT, toCommit)) {
-    await setAutoFixBlocker(
+    setFormatHoldoff(
       repoPath,
       branch,
-      "format",
-      `"${FORMAT_FIX_SUBJECT}" already in the last 10 commits but the formatter produced a diff ` +
-        `again on ${toCommit.join(", ")} — looks like an oscillation, not forward progress.`,
+      `oscillation on ${toCommit.join(", ")} (already formatted within last 10 commits)`,
     );
     await resetShadowDirty(shadowPath);
     return {
       committed: false,
       pushed: false,
       leftovers: [],
-      error: `format fix loop detected on ${toCommit.join(", ")} — blocked, see ~/.chong/state/`,
+      error: `format oscillation on ${toCommit.join(", ")} — holding off 1h`,
       blocked: true,
     };
   }
@@ -1391,13 +1491,29 @@ export async function runFormatFix(
   await git(["add", "--", ...toCommit], shadowPath);
   const commitR = await git(["commit", "-m", FORMAT_FIX_SUBJECT, "--no-verify"], shadowPath);
   if (!commitR.ok) {
-    return { committed: false, pushed: false, leftovers: [], error: `commit: ${commitR.err}` };
+    await git(["reset", "-q"], shadowPath);
+    await resetShadowDirty(shadowPath);
+    setFormatHoldoff(repoPath, branch, `commit failed: ${commitR.err.slice(0, 120)}`);
+    return {
+      committed: false,
+      pushed: false,
+      leftovers: [],
+      error: `commit failed (holding off 1h): ${commitR.err}`,
+      blocked: true,
+    };
   }
 
   const pushR = await git(["push", remote, `HEAD:refs/heads/${branch}`], shadowPath);
   if (!pushR.ok) {
     await git(["reset", "--hard", `${remote}/${branch}`], shadowPath);
-    return { committed: true, pushed: false, leftovers: [], error: `push: ${pushR.err}` };
+    setFormatHoldoff(repoPath, branch, `push failed: ${pushR.err.slice(0, 120)}`);
+    return {
+      committed: true,
+      pushed: false,
+      leftovers: [],
+      error: `push failed (holding off 1h): ${pushR.err}`,
+      blocked: true,
+    };
   }
 
   const head = await git(["rev-parse", "HEAD"], shadowPath);

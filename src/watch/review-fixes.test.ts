@@ -12,7 +12,13 @@ import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "../util";
 import { fenceUntrustedText, scrubbedAgentEnv } from "./agent";
-import { subjectRepeatsRecently } from "./checks";
+import {
+  FORMAT_HOLDOFF_MS,
+  formatHoldoffPath,
+  readFormatHoldoff,
+  setFormatHoldoff,
+  subjectRepeatsRecently,
+} from "./checks";
 import {
   acquireDeployClaim,
   formatDeployClaim,
@@ -512,5 +518,27 @@ describe("subjectRepeatsRecently file-overlap oscillation guard", () => {
     expect(await subjectRepeatsRecently(dir, "FIX: code formatting", ["a.js"])).toBe(true);
     // Without file list, still matches by subject.
     expect(await subjectRepeatsRecently(dir, "FIX: code formatting")).toBe(true);
+  });
+
+  test("format hold-off semaphore lives under .chong/tmp/ with Windows-safe path and expires after 1h", () => {
+    const dir = makeTmp("chong-fmt-holdoff-");
+    const t0 = 1_700_000_000_000;
+    const p = formatHoldoffPath(dir, "feature/a:b");
+    expect(p).toContain(path.join(".chong", "tmp"));
+    expect(path.basename(p)).toBe("format-holdoff-feature_a_b.json");
+
+    setFormatHoldoff(dir, "main", "formatter failed", FORMAT_HOLDOFF_MS, t0);
+    const active = readFormatHoldoff(dir, "main", t0 + 30 * 60 * 1_000);
+    expect(active).not.toBeNull();
+    expect(active?.reason).toBe("formatter failed");
+    expect(active?.remainingMs).toBe(30 * 60 * 1_000);
+
+    // After 1 hour, hold-off expires automatically and removes the semaphore file.
+    expect(readFormatHoldoff(dir, "main", t0 + FORMAT_HOLDOFF_MS + 1)).toBeNull();
+    expect(existsSync(formatHoldoffPath(dir, "main"))).toBe(false);
+
+    const parsed = parseArgs(["--auto-format", "/some/repo"]);
+    expect(parsed.flags["auto-format"]).toBe(true);
+    expect(parsed.positional).toEqual(["/some/repo"]);
   });
 });

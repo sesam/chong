@@ -90,6 +90,8 @@ export async function cmdWatch(argv: string[]): Promise<void> {
     flags["auto-fix"] === true
       ? true
       : !deployOnly && flags["no-auto-fix"] !== true && !implicitDeployOnly;
+  const autoFormat =
+    flags["auto-format"] === true ? true : flags["no-auto-format"] === true ? false : autoFix;
   const logFile = typeof flags["log-file"] === "string" ? flags["log-file"] : undefined;
 
   // Local stage deploy (default on for FRONTEND). Legacy --no-auto-promote-stage still disables it.
@@ -136,6 +138,7 @@ export async function cmdWatch(argv: string[]): Promise<void> {
     autoMaintain,
     autoRebase,
     autoFix,
+    autoFormat,
     autoDeployStage: effectiveAutoDeploy,
     deployCooldownSec,
     stageDeployCmd,

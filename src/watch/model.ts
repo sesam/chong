@@ -96,6 +96,8 @@ export type WatchConfig = {
   prodDeployedSha: string | null;
   /** Run post-commit mutating auto-fixes (`i18n`, `lockfile`, `format`, lint `--fix`). Default true unless deploy-only. */
   autoFix?: boolean;
+  /** Run ONLY minimalistic post-commit formatting (with 1h hold-off on trouble) even in deploy-only mode. */
+  autoFormat?: boolean;
   /** Run without a TTY / alt-screen TUI (for systemd / always-on VM daemons). */
   headless?: boolean;
   /** Override path for the rotating persistent watch log file (empty = default under ~/.chong/logs). */

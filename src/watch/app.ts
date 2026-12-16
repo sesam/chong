@@ -10,6 +10,7 @@ import {
   commitDiffU0,
   ensureShadow,
   isAutoFix,
+  readFormatHoldoff,
   reconcileLocalMain,
   runFormatFix,
   runI18nFix,
@@ -773,7 +774,33 @@ export async function runWatch(
       }
     }
 
-    if (src !== "remote" || cfg.autoFix === false) return;
+    const fullAutoFix = cfg.autoFix !== false;
+    const formatOnly = !fullAutoFix && cfg.autoFormat === true;
+    if (src !== "remote" || (!fullAutoFix && !formatOnly)) return;
+
+    // Minimalistic format-only mode (e.g. clawd VM with `--auto-format`):
+    // auto-deploy always takes priority, and any trouble backs off for 1h via `.chong/tmp/`.
+    if (formatOnly) {
+      if (stageDeploying || !cfg.formatCmd.trim()) return;
+      if (readFormatHoldoff(repoPath, headBranch)) return;
+      const shadow = await ensureOwnedShadow(repoPath, `${remote}/${headBranch}`);
+      if (shadow.error) return;
+      const formatFix = await runFormatFix(
+        repoPath,
+        shadow.shadowPath,
+        sha,
+        cfg.formatCmd,
+        remote,
+        headBranch,
+      );
+      if (formatFix.error) {
+        addNotice(c.yellow(`⚠ ${sha.slice(0, 7)} format: ${formatFix.error}`));
+      } else if (formatFix.committed) {
+        addNotice(c.green(`✓ ${sha.slice(0, 7)}: formatting applied → pushed to ${headBranch}`));
+      }
+      paint();
+      return;
+    }
 
     const shadow = await ensureOwnedShadow(repoPath, `${remote}/${headBranch}`);
     if (shadow.error) {
@@ -876,20 +903,22 @@ export async function runWatch(
     paint();
 
     // Format fix
-    const formatFix = await runFormatFix(
-      repoPath,
-      shadow.shadowPath,
-      sha,
-      cfg.formatCmd,
-      remote,
-      headBranch,
-    );
-    if (formatFix.error) {
-      addNotice(c.red(`✗ ${sha.slice(0, 7)} format: ${formatFix.error}`));
-    } else if (formatFix.committed) {
-      addNotice(c.green(`✓ ${sha.slice(0, 7)}: formatting applied → pushed to ${headBranch}`));
+    if (cfg.autoFormat !== false) {
+      const formatFix = await runFormatFix(
+        repoPath,
+        shadow.shadowPath,
+        sha,
+        cfg.formatCmd,
+        remote,
+        headBranch,
+      );
+      if (formatFix.error) {
+        addNotice(c.yellow(`⚠ ${sha.slice(0, 7)} format: ${formatFix.error}`));
+      } else if (formatFix.committed) {
+        addNotice(c.green(`✓ ${sha.slice(0, 7)}: formatting applied → pushed to ${headBranch}`));
+      }
+      paint();
     }
-    paint();
 
     // Count remote commits toward auto-maintain (every N).
     if (cfg.autoMaintain) {

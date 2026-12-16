@@ -45,6 +45,7 @@ Options:
   --no-auto-maintain           disable scheduled commit-producing maintain
   --no-auto-inject             never auto-push/cherry-pick local head commits onto origin
   --no-auto-fix                disable mutating post-commit & lint auto-fix pushes
+  --auto-format                enable minimalistic post-commit formatting only (1h hold-off in .chong/tmp/ on trouble)
   --deploy-only                shorthand for --no-agent --no-auto-maintain --no-auto-inject --no-auto-fix
   --no-auto-rebase             never fast-forward / rebase the local head branch onto origin
   --no-auto-deploy-stage       disable local app-ci deploy cooldown (FRONTEND)

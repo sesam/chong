@@ -38,6 +38,7 @@ const BOOLEAN_FLAGS = new Set([
   "all",
   "allow-old-chong",
   "auto-fix",
+  "auto-format",
   "deploy-only",
   "fix",
   "force",

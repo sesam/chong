@@ -48,7 +48,7 @@ const HELP = `chong — ship change-lists to the company git backend
                                         rebase of local main onto origin when clean, and (FRONTEND)
                                         local stage deploy after 60s quiet on origin/main
                                          (--headless, --deploy-only, --no-auto-fix,
-                                          --log-file <path>, --deploy-aws-profile <p>,
+                                          --auto-format, --log-file <path>, --deploy-aws-profile <p>,
                                           --no-agent, --no-auto-maintain, --no-auto-inject,
                                           --no-auto-rebase,
                                           --no-auto-deploy-stage, --deploy-cooldown <s>,
