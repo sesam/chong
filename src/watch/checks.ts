@@ -1104,6 +1104,7 @@ export async function runLintFix(
 
   const pushR = await git(["push", remote, `HEAD:refs/heads/${branch}`], shadowPath);
   if (!pushR.ok) {
+    await git(["reset", "--hard", `${remote}/${branch}`], shadowPath);
     return { committed: true, pushed: false, leftovers, error: `push: ${pushR.err}` };
   }
 
@@ -1284,6 +1285,7 @@ export async function runI18nFix(
 
   const pushR = await git(["push", remote, `HEAD:refs/heads/${branch}`], shadowPath);
   if (!pushR.ok) {
+    await git(["reset", "--hard", `${remote}/${branch}`], shadowPath);
     return { committed: true, pushed: false, leftovers, error: `push: ${pushR.err}` };
   }
 
@@ -1370,6 +1372,7 @@ export async function runFormatFix(
 
   const pushR = await git(["push", remote, `HEAD:refs/heads/${branch}`], shadowPath);
   if (!pushR.ok) {
+    await git(["reset", "--hard", `${remote}/${branch}`], shadowPath);
     return { committed: true, pushed: false, leftovers: [], error: `push: ${pushR.err}` };
   }
 
@@ -1399,6 +1402,11 @@ export async function runLockfileFix(
   remote: string,
   branch: string,
 ): Promise<FixResult> {
+  // Never run pnpm lockfile regeneration on npm-only repos (no tracked pnpm-lock.yaml).
+  const trackedLock = await git(["ls-files", "--error-unmatch", "pnpm-lock.yaml"], shadowPath);
+  if (!trackedLock.ok) {
+    return { committed: false, pushed: false, leftovers: [], error: null };
+  }
   const files = await commitFiles(repoPath, sha);
   if (!files.some(isManifest) || files.some(isLockfile)) {
     return { committed: false, pushed: false, leftovers: [], error: null };
@@ -1425,11 +1433,14 @@ export async function runLockfileFix(
   await git(["add", "--", ...lockFiles], shadowPath);
   const commitR = await git(["commit", "-m", "FIX: pnpm lockfile", "--no-verify"], shadowPath);
   if (!commitR.ok) {
+    await git(["reset", "-q"], shadowPath);
+    await resetShadowDirty(shadowPath);
     return { committed: false, pushed: false, leftovers, error: `commit: ${commitR.err}` };
   }
 
   const pushR = await git(["push", remote, `HEAD:refs/heads/${branch}`], shadowPath);
   if (!pushR.ok) {
+    await git(["reset", "--hard", `${remote}/${branch}`], shadowPath);
     return { committed: true, pushed: false, leftovers, error: `push: ${pushR.err}` };
   }
 
@@ -1706,7 +1717,10 @@ export async function runMaintenance(
   opts: MaintOpts = {},
 ): Promise<MaintResult> {
   const mode = opts.mode ?? "full";
-  if (cmds.supports && !cmds.supports.depsBump) {
+  const hasTrackedPnpmLock = (
+    await git(["ls-files", "--error-unmatch", "pnpm-lock.yaml"], shadowPath)
+  ).ok;
+  if ((cmds.supports && !cmds.supports.depsBump) || !hasTrackedPnpmLock) {
     return runGenericMaintenance(repoPath, shadowPath, cmds, remote, branch, onStep, mode);
   }
   const agentI18n = opts.agentI18n !== false && !!findAgentBin();
@@ -1726,6 +1740,8 @@ export async function runMaintenance(
       if (head.ok) {
         await git(["update-ref", `refs/remotes/${remote}/${branch}`, head.out], repoPath);
       }
+    } else {
+      await git(["reset", "--hard", `${remote}/${branch}`], shadowPath);
     }
     return { ok: pr.ok, err: pr.err };
   };

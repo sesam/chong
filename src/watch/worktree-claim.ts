@@ -109,13 +109,29 @@ export function readWorktreeClaim(shadowPath: string): WorktreeClaim | null {
   }
 }
 
-/** Active when the owner file exists and its mtime is within the stale window. */
+/**
+ * Active when the owner file exists, its mtime is within the stale window, and — if the
+ * claim belongs to a process on THIS host with a recorded PID — that PID is still alive.
+ * This lets a `kill -9` crash recover immediately instead of blocking shadows for 20m.
+ */
 export function isWorktreeClaimActive(shadowPath: string, nowMs = Date.now()): boolean {
   const p = worktreeOwnerPath(shadowPath);
   if (!existsSync(p)) return false;
   try {
     const st = statSync(p);
-    return nowMs - st.mtimeMs < WORKTREE_CLAIM_STALE_MS;
+    if (nowMs - st.mtimeMs >= WORKTREE_CLAIM_STALE_MS) return false;
+    const claim = readWorktreeClaim(shadowPath);
+    if (claim && typeof claim.pid === "number" && claim.pid > 0) {
+      const localHost = identity().host;
+      if (claim.host && localHost && claim.host === localHost) {
+        try {
+          process.kill(claim.pid, 0);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === "ESRCH") return false;
+        }
+      }
+    }
+    return true;
   } catch {
     return false;
   }

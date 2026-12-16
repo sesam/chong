@@ -60,9 +60,11 @@ const ENV_ALLOW_EXACT = new Set([
   "XDG_CONFIG_HOME",
   "XDG_CACHE_HOME",
   "XDG_DATA_HOME",
-  // mcpify-agent talks to a local/offline Ollama; an operator who moved it off the
-  // default host:port still needs this to reach it.
+  // mcpify-agent talks to local/offline Ollama + mcp-ify; pass its config overrides through.
   "OLLAMA_HOST",
+  "MCPIFY_URL",
+  "MCPIFY_AGENT_MODEL",
+  "MCPIFY_ROUTER_MODEL",
 ]);
 /** Locale vars (LC_ALL, LC_CTYPE, ...) — not secret-shaped, agent needs them. */
 const ENV_ALLOW_PREFIX = ["LC_"];

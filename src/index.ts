@@ -14,10 +14,11 @@ import { cmdVerify } from "./commands/verify";
 import { cmdWatch } from "./commands/watch";
 import { c } from "./util";
 import { versionLine } from "./version";
+import { runAllShutdownHooks } from "./watch/runtime";
 
 const HELP = `chong — ship change-lists to the company git backend
 
-  chong commit -m "<msg>" [<path>...] [--rm <a,b>] [--patch <file>] [--no-verify]
+  chong commit -m "<msg>" [<path>...] [--rm <a,b>] [--patch <file>] [--no-verify] [--allow-branch]
                                         atomic commit that bypasses the shared git
                                         index — safe alongside parallel agents in the
                                         same worktree
@@ -25,10 +26,9 @@ const HELP = `chong — ship change-lists to the company git backend
                                         run the repo's checks (ruff for Python repos,
                                         or "checks" in .chong/config.json); exits non-zero
                                         on failure. Default: changed files only
-  chong deploy <target> [--sha <sha>] [--yes] [--force-gate] | --list
-                                        gated local deploy of one "targets" entry from
-                                        .chong/config.json (checks + CI must pass; never
-                                        automatic unless the target sets auto: true)
+  chong deploy <target|stage|prod> [--sha <sha>] [--yes] [--force] [--force-gate] [--allow-old-chong] | --list
+                                        gated local deploy of one "targets" entry or a
+                                        stage/prod lane from .chong/config.json
   chong new "<title>" [--repo <name>]   create a CL + worktree off latest main
   chong upload                          format, push, squash-merge to main
   chong status                          your open chongs (local + remote)
@@ -47,7 +47,8 @@ const HELP = `chong — ship change-lists to the company git backend
                                         push, to allow a commit --amend), auto fast-forward /
                                         rebase of local main onto origin when clean, and (FRONTEND)
                                         local stage deploy after 60s quiet on origin/main
-                                         (--headless, --log-file <path>, --deploy-aws-profile <p>,
+                                         (--headless, --deploy-only, --no-auto-fix,
+                                          --log-file <path>, --deploy-aws-profile <p>,
                                           --no-agent, --no-auto-maintain, --no-auto-inject,
                                           --no-auto-rebase,
                                           --no-auto-deploy-stage, --deploy-cooldown <s>,
@@ -55,12 +56,36 @@ const HELP = `chong — ship change-lists to the company git backend
   chong shadow-work [<path>] [--remote <r>] [--format-cmd <cmd>]
                                         manually run i18n + format checks on the
                                         latest origin/main commit via main-shadow
-  chong check i18n [<path>] [--json]    list hardcoded user-facing strings not
+  chong check i18n [<path>] [--all] [--json]
+                                        list hardcoded user-facing strings not
                                         wrapped in t() (detection feedback view)
   chong --version                       build commit + timestamp (repos can require a minimum
                                         via "minChongBuild" in .chong/config.json)
   chong auth login                      save server URL + PAT to ~/.chong/auth.json
 `;
+
+function hasHelpFlag(args: string[]): boolean {
+  for (const a of args) {
+    if (a === "--") return false;
+    if (a === "-h" || a === "--help") return true;
+  }
+  return false;
+}
+
+function installCliShutdownHandlers(): void {
+  let stopping = false;
+  const onSignal = (sig: "SIGINT" | "SIGTERM" | "SIGHUP", code: number) => {
+    if (stopping) return;
+    stopping = true;
+    console.error(
+      c.yellow(`\n⚠ ${sig} — stopping active deploy/child processes and releasing claims…`),
+    );
+    void runAllShutdownHooks(5_000).finally(() => process.exit(code));
+  };
+  process.on("SIGINT", () => onSignal("SIGINT", 130));
+  process.on("SIGTERM", () => onSignal("SIGTERM", 143));
+  process.on("SIGHUP", () => onSignal("SIGHUP", 129));
+}
 
 async function main(): Promise<void> {
   const [, , cmd, ...rest] = process.argv;
@@ -74,6 +99,19 @@ async function main(): Promise<void> {
     process.stdout.write(`${versionLine()}\n`);
     return;
   }
+
+  // Centralized --help / -h guard before dispatch so `chong watch --help` or
+  // `chong shadow-work --help` can never launch a daemon or mutate a repo.
+  // Commands with dedicated subcommand usage (`commit`, `deploy`, `check`) handle it themselves.
+  if (hasHelpFlag(rest) && cmd !== "commit" && cmd !== "deploy" && cmd !== "check") {
+    process.stdout.write(HELP);
+    return;
+  }
+
+  // `watch` installs its own terminal-restoring shutdown handlers; every other command
+  // (especially `chong deploy` and `chong shadow-work`) needs graceful cleanup so Ctrl-C
+  // kills detached deploy child groups and releases S3 + worktree claims.
+  if (cmd !== "watch") installCliShutdownHandlers();
 
   switch (cmd) {
     case "auth": {

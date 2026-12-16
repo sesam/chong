@@ -84,8 +84,19 @@ describe("verifyBeforeUpload", () => {
     expect(r?.message).toMatch(/stage changed to bbbbbbb/);
   });
 
-  test("live already equal to our sha is fine (idempotent)", async () => {
-    expect(await verifyBeforeUpload(stage(), deps({ readLiveCommit: async () => SHA }))).toBeNull();
+  test("returns noop when another watch finished deploying our sha while we built (unless forced)", async () => {
+    const r = await verifyBeforeUpload(stage(), deps({ readLiveCommit: async () => SHA }));
+    expect(r?.action).toBe("noop");
+    expect(r?.message).toMatch(/already deployed aaaaaaa/);
+    expect(
+      await verifyBeforeUpload(stage({ force: true }), deps({ readLiveCommit: async () => SHA })),
+    ).toBeNull();
+    expect(
+      await verifyBeforeUpload(
+        stage({ liveAtStart: SHA }),
+        deps({ readLiveCommit: async () => SHA }),
+      ),
+    ).toBeNull();
   });
 
   test("prod skips the origin check and still checks live", async () => {

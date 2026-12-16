@@ -37,6 +37,8 @@ export type Args = {
 const BOOLEAN_FLAGS = new Set([
   "all",
   "allow-old-chong",
+  "auto-fix",
+  "deploy-only",
   "fix",
   "force",
   "force-gate",

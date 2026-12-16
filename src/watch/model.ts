@@ -94,6 +94,8 @@ export type WatchConfig = {
    * reachable. Null ⇒ fall back to `origin/prod` when that remote ref exists.
    */
   prodDeployedSha: string | null;
+  /** Run post-commit mutating auto-fixes (`i18n`, `lockfile`, `format`, lint `--fix`). Default true unless deploy-only. */
+  autoFix?: boolean;
   /** Run without a TTY / alt-screen TUI (for systemd / always-on VM daemons). */
   headless?: boolean;
   /** Override path for the rotating persistent watch log file (empty = default under ~/.chong/logs). */

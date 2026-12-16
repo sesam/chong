@@ -937,6 +937,18 @@ export async function runTargetDeploy(
       }
     }
 
+    if (!force && marker && keyPrefix && claim) {
+      const stillOurs =
+        !claimLost && (await readDeployClaim(marker.bucket, keyPrefix))?.id === claim.id;
+      if (!stillOurs) {
+        return {
+          action: "deferred",
+          message: `${target.name}: deploy finished after claim was lost — skipping marker overwrite`,
+          sha,
+        };
+      }
+    }
+
     const who = (await repo.userName(repoPath)) ?? process.env.USER ?? "unknown";
     writeDeployedSha(repoPath, target.name, sha, who);
     if (marker && keyPrefix) {

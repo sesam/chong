@@ -14,7 +14,7 @@ import { repo } from "../watch/repo";
 import {
   defaultProdDeployCmd,
   defaultStageDeployCmd,
-  loadRepoDeployConfig,
+  loadRepoDeployConfigAt,
   prodDeployedShaBucket,
   resolveLiveProdTip,
   resolveLiveStageTip,
@@ -131,7 +131,9 @@ async function cmdLaneDeploy(
     process.exit(1);
   }
 
-  const stale = staleChongMessage(loadRepoDeployConfig(repoPath));
+  const stale = staleChongMessage(
+    loadRepoDeployConfigAt(repoPath, isAkk ? null : `${remote}/${mainBranch}`),
+  );
   if (stale && flags["allow-old-chong"] !== true) {
     console.error(c.red(`✗ ${stale}`));
     console.error(c.dim("  to deploy with this chong anyway, knowingly: add --allow-old-chong"));
@@ -149,13 +151,16 @@ async function cmdLaneDeploy(
     process.exit(1);
   }
 
-  const force = flags.force === true || flags["force-gate"] === true;
+  // Keep `--force` (override S3 claim / already-live check) strictly separate from
+  // `--force-gate` (bypass lint/import gates) so skipping lint never steals another machine's upload.
+  const force = flags.force === true;
   const forceGate = flags["force-gate"] === true;
   if (flags.yes !== true) {
+    const suffix = [force ? "forced" : "", forceGate ? "no gate" : ""].filter(Boolean).join(", ");
     const ok = await confirm(
       c.yellow(
         `Deploy ${lane.label} @ ${sha.slice(0, 7)} from this machine (\`${lane.cmd}\`)${
-          force ? " (forced)" : ""
+          suffix ? ` (${suffix})` : ""
         }? [y/N] `,
       ),
     );
@@ -260,7 +265,9 @@ export async function cmdDeploy(argv: string[]): Promise<void> {
     process.exit(1);
   }
 
-  const stale = staleChongMessage(loadRepoDeployConfig(repoPath));
+  const stale = staleChongMessage(
+    loadRepoDeployConfigAt(repoPath, isAkk ? null : `${remote}/${mainBranch}`),
+  );
   if (stale && flags["allow-old-chong"] !== true) {
     console.error(c.red(`✗ ${stale}`));
     console.error(c.dim("  to deploy with this chong anyway, knowingly: add --allow-old-chong"));

@@ -604,6 +604,26 @@ export function defaultProdDeployCmd(repoPath: string): string | null {
  * Appends to `.gitignore` only when no existing rule already covers it, and never rewrites
  * what is there.
  */
+export function loadRepoDeployConfigAt(repoPath: string, ref?: string | null): RepoDeployConfig {
+  if (ref && detectVcs(repoPath)?.kind !== "akk") {
+    try {
+      const r = Bun.spawnSync(["git", "show", `${ref}:.chong/config.json`], {
+        cwd: repoPath,
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: 5_000,
+      });
+      if (r.exitCode === 0) {
+        const text = r.stdout.toString("utf8").trim();
+        if (text) return JSON.parse(text) as RepoDeployConfig;
+      }
+    } catch {
+      /* fall through to working-tree config */
+    }
+  }
+  return loadRepoDeployConfig(repoPath);
+}
+
 export function ensureChongIgnored(repoPath: string): void {
   try {
     mkdirSync(path.join(repoPath, ".chong"), { recursive: true });
@@ -611,23 +631,29 @@ export function ensureChongIgnored(repoPath: string): void {
     return;
   }
   const gitignore = path.join(repoPath, ".gitignore");
+  const akkIgnore = path.join(repoPath, ".ignore");
+  const isAkk = detectVcs(repoPath)?.kind === "akk";
+  const hasRule = (file: string): boolean => {
+    if (!existsSync(file)) return false;
+    try {
+      return readFileSync(file, "utf8")
+        .split("\n")
+        .map((l) => l.trim())
+        .some((l) =>
+          [".chong", ".chong/", ".chong/*", "/.chong", "/.chong/", "/.chong/*"].includes(l),
+        );
+    } catch {
+      return false;
+    }
+  };
+  if (hasRule(gitignore) || (isAkk && hasRule(akkIgnore))) return;
+
+  const target = isAkk && (existsSync(akkIgnore) || !existsSync(gitignore)) ? akkIgnore : gitignore;
   try {
-    const existing = existsSync(gitignore) ? readFileSync(gitignore, "utf8") : "";
-    const covered = existing
-      .split("\n")
-      .map((l) => l.trim())
-      .some((l) =>
-        [".chong", ".chong/", ".chong/*", "/.chong", "/.chong/", "/.chong/*"].includes(l),
-      );
-    if (covered) return;
+    const existing = existsSync(target) ? readFileSync(target, "utf8") : "";
     const prefix = existing === "" || existing.endsWith("\n") ? "" : "\n";
-    // `.chong/` holds two different kinds of thing, so the rule cannot be a blanket
-    // ignore: state.json, stage-deployed-sha and wt/ are machine-local and must never be
-    // committed, but config.json is deliberate per-repo configuration — which repo, which
-    // deploy command, which marker bucket — and ignoring it would mean every clone and
-    // every teammate silently loses it. The negation keeps state out and config in.
     appendFileSync(
-      gitignore,
+      target,
       `${prefix}\n# chong: machine-local state ignored, per-repo config committed.\n# The trailing /* matters: git does not descend into an ignored DIRECTORY, so a\n# negation for a file inside one is unreachable and config.json stays ignored.\n.chong/*\n!.chong/config.json\n`,
     );
   } catch {
@@ -934,7 +960,7 @@ export async function verifyBeforeUpload(
     if (current.id !== claim.id) {
       return deferred(`claim now held by ${formatClaimHolder(current)}`, { claim: current });
     }
-    if (current.sha !== claim.sha || current.sha !== sha) {
+    if (!sameSha(current.sha, claim.sha) || !sameSha(current.sha, sha)) {
       return deferred(`claim is for ${short(current.sha)}, not ${short(sha)}`);
     }
     if (isClaimStale(current, deps.now?.() ?? Date.now())) {
@@ -949,7 +975,7 @@ export async function verifyBeforeUpload(
       return deferred(`could not fetch ${ref} to confirm the tip (${res.error.slice(0, 120)})`);
     const now = res.sha.toLowerCase();
     if (!now) return deferred(`could not resolve ${ref} after fetch`);
-    if (now !== sha) {
+    if (!sameSha(now, sha)) {
       return deferred(
         `${ref} moved to ${short(now)} since this deploy picked ${short(sha)}; the next tick ships the new tip`,
       );
@@ -958,7 +984,15 @@ export async function verifyBeforeUpload(
 
   const liveNow = (await deps.readLiveCommit())?.toLowerCase() ?? null;
   const liveStart = input.liveAtStart?.toLowerCase() ?? null;
-  if (liveNow !== liveStart && liveNow !== sha) {
+  // Another machine finished deploying this exact SHA while we were building — skip duplicate upload.
+  if (!force && liveNow && sameSha(liveNow, sha) && !sameSha(liveStart, sha)) {
+    return {
+      action: "noop",
+      message: `${target} already deployed ${short(sha)} by another watch — skipping duplicate upload`,
+      sha,
+    };
+  }
+  if (liveNow !== liveStart && !sameSha(liveNow, liveStart) && !sameSha(liveNow, sha)) {
     return deferred(
       `${target} changed to ${liveNow ? short(liveNow) : "(none)"} while this deploy was preparing`,
     );
@@ -1460,6 +1494,7 @@ async function lintGate(
   tip: string,
   agent: boolean,
   onTreeTouched?: () => void | Promise<void>,
+  autoFix = true,
 ): Promise<StageDeployResult | null> {
   if (!baseSha) return null;
 
@@ -1468,6 +1503,14 @@ async function lintGate(
 
   let run = await runLint(shadowPath, files);
   if (run.ok) return null;
+  if (!autoFix) {
+    const preview = formatLintSummary(run.errors).slice(0, 300);
+    return {
+      action: "blocked",
+      message: `lint blocks stage deploy${preview ? `: ${preview}` : ""}`,
+      sha: tip,
+    };
+  }
   await onTreeTouched?.();
 
   // Pass the exact `baseSha..tip` file list directly — works on trunk-based repos without
@@ -1824,6 +1867,19 @@ export async function runLocalProdDeploy(
       };
     }
 
+    // Re-check claim ownership after upload before writing live markers: if this machine
+    // slept and woke right as upload finished, another watch may have shipped a newer SHA.
+    if (!force && markerBucket && heldClaim) {
+      const stillOurs = !claimLost && (await readDeployClaim(markerBucket))?.id === heldClaim.id;
+      if (!stillOurs) {
+        return {
+          action: "deferred",
+          message: "prod deploy finished after claim was lost — skipping marker overwrite",
+          sha,
+        };
+      }
+    }
+
     // Same order as stage: live markers under the claim, then release it, then the
     // bookkeeping (tags, history, Discord) and the post-deploy jobs without holding it.
     if (markerBucket) {
@@ -1928,6 +1984,7 @@ export async function runLocalStageDeploy(
   deployCmd: string,
   opts: {
     agent?: boolean;
+    autoFix?: boolean;
     importScan?: boolean;
     force?: boolean;
     forceGate?: boolean;
@@ -2036,6 +2093,7 @@ export async function runLocalStageDeploy(
           // Stop any in-flight build BEFORE lint fixes mutate/clean shadowPath.
           if (buildP) await buildP.catch(() => {});
         },
+        opts.autoFix !== false,
       );
       lintResult = await lintP;
       if (lintResult) {
@@ -2137,6 +2195,19 @@ export async function runLocalStageDeploy(
         message: `deploy failed${where}: ${tail.split("\n").slice(-3).join(" | ") || "non-zero exit"}`,
         sha: tip,
       };
+    }
+
+    // Re-check claim ownership after upload before writing live markers: if this machine
+    // slept and woke right as upload finished, another watch may have shipped a newer SHA.
+    if (!force && markerBucket && heldClaim) {
+      const stillOurs = !claimLost && (await readDeployClaim(markerBucket))?.id === heldClaim.id;
+      if (!stillOurs) {
+        return {
+          action: "deferred",
+          message: "stage deploy finished after claim was lost — skipping marker overwrite",
+          sha: tip,
+        };
+      }
     }
 
     // The live markers are part of the deploy, so they are written while we still hold the

@@ -159,7 +159,7 @@ export function parseAkkLog(raw: string): Commit[] {
   for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue;
     const m = line.match(
-      /^([0-9a-f]{7,64})(?:\s+\([^)]*\))?\s{2}(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s{2}(\S+)\s{2}(.*)$/i,
+      /^([0-9a-f]{7,64})(?:\s+\([^)]*\))?\s{2}(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s{2}(.+?)\s{2}(.*)$/i,
     );
     if (!m) continue;
     const [, sha, dt, author, subject] = m;
@@ -327,8 +327,16 @@ export async function ensureAkkShadow(
     const cl = await runAkk(["clone", akkCfg.repo, shadowPath], path.dirname(shadowPath));
     if (!cl.ok) return { shadowPath, claim, error: `akk clone: ${cl.err || cl.out}` };
   }
-  const co = await runAkk(["checkout", ref], shadowPath);
-  if (!co.ok) return { shadowPath, claim, error: `akk checkout ${ref}: ${co.err || co.out}` };
+  let co = await runAkk(["checkout", ref], shadowPath);
+  if (!co.ok) {
+    // akk checkout refuses uncommitted files (e.g. copied .env or previous build output).
+    // Recreate a clean shadow clone at `ref` instead of permanently blocking subsequent deploys.
+    rmSync(shadowPath, { recursive: true, force: true });
+    const cl = await runAkk(["clone", akkCfg.repo, shadowPath], path.dirname(shadowPath));
+    if (!cl.ok) return { shadowPath, claim, error: `akk clone: ${cl.err || cl.out}` };
+    co = await runAkk(["checkout", ref], shadowPath);
+    if (!co.ok) return { shadowPath, claim, error: `akk checkout ${ref}: ${co.err || co.out}` };
+  }
 
   // Symlink node_modules + profile extras (.venv) from source repo.
   for (const rel of ["node_modules", ...detectRepoProfile(repoPath).shadowLinks]) {

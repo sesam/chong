@@ -45,7 +45,7 @@ import {
 import {
   defaultProdDeployCmd,
   formatDeployStepSuffix,
-  loadRepoDeployConfig,
+  loadRepoDeployConfigAt,
   prodDeployedShaBucket,
   resolveLiveProdTip,
   resolveLiveStageTip,
@@ -156,6 +156,9 @@ export async function runWatch(
   let lastAutoMaintAt = 0;
   let startupMaintQueued = false;
   let stageDeployBlockedForTip: string | null = null;
+  let stageDeployBlockedAt = 0;
+  /** Retry transient deploy/shadow/claim blocks after 10 min so stage never stays stale overnight. */
+  const STAGE_BLOCK_TTL_MS = 10 * 60 * 1_000;
   /** Cooldown: deploy this origin/main tip once `stageDeployAt` elapses. */
   let pendingStageDeploySha: string | null = null;
   let stageDeployAt: number | null = null; // epoch ms
@@ -180,7 +183,8 @@ export async function runWatch(
   // picker instead of the stage lane deploy. Loaded async; empty for FRONTEND-shaped repos.
   let deployTargets: DeployTarget[] = [];
   let targetDeploying = false;
-  const autoTargetTried = new BoundedSet<string>(1000);
+  /** Epoch ms until which `<target>@<tip>` should not be retried (Infinity = done/fresh). */
+  const autoTargetRetryAfter = new Map<string, number>();
   let autoTargetTip: string | null = null;
   let autoTargetTipAt = 0;
   // Re-read on every origin/main tip change and before each auto deploy, not just at start: an
@@ -259,7 +263,9 @@ export async function runWatch(
   let staleForce: (() => void) | null = null;
   let staleForced = false;
   function checkChongFreshness(): void {
-    const msg = staleChongMessage(loadRepoDeployConfig(cfg.repoPath));
+    const headBranch = pipeline?.lanes[0]?.name ?? cfg.branches[0] ?? "main";
+    const remoteRef = isAkkRepo ? null : `${cfg.remote}/${headBranch}`;
+    const msg = staleChongMessage(loadRepoDeployConfigAt(cfg.repoPath, remoteRef));
     if (msg === staleChong) return;
     staleChong = msg;
     ui.staleChong = msg;
@@ -466,7 +472,10 @@ export async function runWatch(
       syncStageDeployUi();
       return;
     }
-    if (sameSha(stageDeployBlockedForTip, mainTip)) return;
+    if (sameSha(stageDeployBlockedForTip, mainTip)) {
+      if (Date.now() - stageDeployBlockedAt < STAGE_BLOCK_TTL_MS) return;
+      stageDeployBlockedForTip = null;
+    }
     if (stageDeploying) return;
     // Another watch is mid-deploy — wait; refresh will re-arm when the claim clears.
     if (remoteStageClaim && !isClaimStale(remoteStageClaim)) {
@@ -527,6 +536,7 @@ export async function runWatch(
         stageDeployCmd,
         {
           agent: agentEnabled,
+          autoFix: cfg.autoFix !== false,
           importScan: cfg.importScan,
           processId,
           onProgress: (msg) => {
@@ -574,12 +584,14 @@ export async function runWatch(
         ui.status = c.yellow(`⏳ ${res.message}`);
       } else if (res.action === "blocked") {
         stageDeployBlockedForTip = tip;
+        stageDeployBlockedAt = Date.now();
         pendingStageDeploySha = null;
         stageDeployAt = null;
         addNotice(c.yellow(`⚠ stage: ${res.message}`));
         ui.status = c.yellow(`⚠ stage: ${res.message}`);
       } else {
         stageDeployBlockedForTip = tip;
+        stageDeployBlockedAt = Date.now();
         pendingStageDeploySha = null;
         stageDeployAt = null;
         addNotice(c.red(`✗ stage: ${res.message}`));
@@ -591,6 +603,7 @@ export async function runWatch(
       stageDeployDetail = "";
       stageDeployStepAt = 0;
       stageDeployBlockedForTip = tip;
+      stageDeployBlockedAt = Date.now();
       pendingStageDeploySha = null;
       stageDeployAt = null;
       const msg = e instanceof Error ? e.message : String(e);
@@ -760,7 +773,7 @@ export async function runWatch(
       }
     }
 
-    if (src !== "remote") return;
+    if (src !== "remote" || cfg.autoFix === false) return;
 
     const shadow = await ensureOwnedShadow(repoPath, `${remote}/${headBranch}`);
     if (shadow.error) {
@@ -1496,32 +1509,45 @@ export async function runWatch(
   function tickAutoTargets(): void {
     const tip = pipeline?.lanes[0]?.tip;
     if (!tip || targetDeploying || staleChong) return;
+    const now = Date.now();
     if (tip !== autoTargetTip) {
       autoTargetTip = tip;
-      autoTargetTipAt = Date.now();
+      autoTargetTipAt = now;
+      if (autoTargetRetryAfter.size > 500) autoTargetRetryAfter.clear();
       void refreshDeployTargets(); // config may have changed with the new commits
       return;
     }
     if (!deployTargets.some((t) => t.auto)) return;
-    if (Date.now() - autoTargetTipAt < cfg.deployCooldownSec * 1000) return;
-    const t = deployTargets.find((x) => x.auto && !autoTargetTried.has(`${x.name}@${tip}`));
+    if (now - autoTargetTipAt < cfg.deployCooldownSec * 1000) return;
+    const t = deployTargets.find((x) => {
+      if (!x.auto) return false;
+      const until = autoTargetRetryAfter.get(`${x.name}@${tip}`);
+      return until === undefined || now >= until;
+    });
     if (!t) return;
     const key = `${t.name}@${tip}`;
-    autoTargetTried.add(key);
+    // Hold in-flight so 1s ticks never re-queue while this target's check/deploy runs.
+    autoTargetRetryAfter.set(key, Number.POSITIVE_INFINITY);
     const run = async () => {
       try {
         const fresh = (await refreshDeployTargets()).find((x) => x.name === t.name && x.auto);
         if (!fresh) return; // removed, or no longer auto, since the last read
         const st = await targetStatus(cfg.repoPath, fresh, tip);
-        if (!st.stale) return;
+        if (!st.stale) return; // fresh — keep Infinity for this tip
         if (st.claim) {
-          // Another watch temporarily holds the claim — retry after cooldown instead of giving up forever.
-          autoTargetTried.delete(key);
+          // Another watch holds the claim — back off 30s (never hammer S3 at 1 Hz).
+          autoTargetRetryAfter.set(key, Date.now() + CLAIM_RETRY_SEC * 1000);
           return;
         }
         const action = await deployTarget(fresh, "auto");
-        if (action === "deferred") autoTargetTried.delete(key);
+        if (action === "deferred") {
+          autoTargetRetryAfter.set(key, Date.now() + CLAIM_RETRY_SEC * 1000);
+        } else if (action === "error" || action === "blocked") {
+          // Transient failures retry after 10m so stage never stays stale overnight.
+          autoTargetRetryAfter.set(key, Date.now() + STAGE_BLOCK_TTL_MS);
+        }
       } catch (e) {
+        autoTargetRetryAfter.set(key, Date.now() + STAGE_BLOCK_TTL_MS);
         addNotice(c.red(`✗ ${t.name} auto-deploy: ${e instanceof Error ? e.message : String(e)}`));
       }
     };

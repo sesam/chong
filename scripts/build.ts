@@ -8,7 +8,10 @@ const sh = (cmd: string[]) => {
 const commit = sh(["git", "rev-parse", "--short", "HEAD"]);
 const dirty = sh(["git", "status", "--porcelain", "--", "src"]).out.length > 0;
 const stampCommit = `${commit.ok ? commit.out : "unknown"}${dirty ? "+dirty" : ""}`;
-const stampTime = new Date().toISOString();
+// Stamp HEAD's committer timestamp (not wall-clock `new Date()`) so rebuilding a stale
+// checkout can never masquerade as newer than a repo's `minChongBuild`.
+const commitDate = sh(["git", "show", "-s", "--format=%cI", "HEAD"]);
+const stampTime = commitDate.ok && commitDate.out ? commitDate.out : new Date().toISOString();
 
 const build = Bun.spawnSync(
   [

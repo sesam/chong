@@ -116,15 +116,48 @@ export function detectRepoProfile(repoPath: string): RepoProfile {
 
   let base: RepoProfile;
   if (hasPkg) {
-    // Today's behaviour, unchanged.
-    base = {
-      kind: "node",
-      formatCmd: "pnpm format",
-      testCmd: "pnpm test",
-      checks: [],
-      supports: { ...ALL },
-      shadowLinks: [],
-    };
+    const hasPnpmLock = existsSync(path.join(repoPath, "pnpm-lock.yaml"));
+    const hasNpmLock = existsSync(path.join(repoPath, "package-lock.json"));
+    const isNpmOnly = hasNpmLock && !hasPnpmLock;
+    let scripts: Record<string, string> | undefined;
+    try {
+      const parsed = JSON.parse(readFileSync(path.join(repoPath, "package.json"), "utf8")) as {
+        scripts?: Record<string, string>;
+      };
+      if (parsed?.scripts && typeof parsed.scripts === "object") scripts = parsed.scripts;
+    } catch {
+      /* ignore malformed package.json */
+    }
+    const hasExplicitScripts = scripts !== undefined && Object.keys(scripts).length > 0;
+    if (isNpmOnly) {
+      base = {
+        kind: "node",
+        formatCmd: scripts?.format ? "npm run format" : "",
+        testCmd: scripts?.test ? "npm test" : "",
+        checks: [],
+        supports: {
+          i18n: Boolean(scripts?.i18n),
+          lockfile: false,
+          depsBump: false,
+          lint: true,
+          importScan: true,
+        },
+        shadowLinks: [],
+      };
+    } else {
+      base = {
+        kind: "node",
+        formatCmd: !hasExplicitScripts || scripts?.format ? "pnpm format" : "",
+        testCmd: !hasExplicitScripts || scripts?.test ? "pnpm test" : "",
+        checks: [],
+        supports: {
+          ...ALL,
+          // Keep bare `{}` package.json backward-compatible; disable i18n when scripts are listed without `i18n`.
+          i18n: !hasExplicitScripts || Boolean(scripts?.i18n),
+        },
+        shadowLinks: [],
+      };
+    }
   } else if (isPython) {
     const r = ruffPrefix(repoPath);
     const checks = pythonChecks(repoPath);

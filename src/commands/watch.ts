@@ -74,14 +74,22 @@ export async function cmdWatch(argv: string[]): Promise<void> {
     typeof flags["format-cmd"] === "string" ? flags["format-cmd"] : profile.formatCmd;
   const testCmd = typeof flags["test-cmd"] === "string" ? flags["test-cmd"] : profile.testCmd;
   const i18nCmd = typeof flags["i18n-cmd"] === "string" ? flags["i18n-cmd"] : "pnpm i18n";
+  const deployOnly = flags["deploy-only"] === true;
   const i18nScan = flags["no-i18n-scan"] !== true && profile.supports.i18n;
-  const agent = flags["no-agent"] !== true;
+  const agent = !deployOnly && flags["no-agent"] !== true;
   const importScan = flags["no-import-scan"] !== true && profile.supports.importScan;
-  const autoMaintain = flags["no-auto-maintain"] !== true && !isAkk;
+  const autoMaintain = !deployOnly && flags["no-auto-maintain"] !== true && !isAkk;
   const autoRebase = flags["no-auto-rebase"] !== true;
   // Master switch for reconcileLocalMain's auto-push (git-only; akk has a single trunk).
-  const autoInject = flags["no-auto-inject"] !== true && !isAkk;
+  const autoInject = !deployOnly && flags["no-auto-inject"] !== true && !isAkk;
   const headless = flags.headless === true || !process.stdin.isTTY;
+  // Dedicated headless VM watchers (`--headless --no-agent --no-auto-maintain --no-auto-inject`)
+  // are deploy-only by convention: skip mutating post-commit fixes unless `--auto-fix` is explicit.
+  const implicitDeployOnly = flags.headless === true && !agent && !autoMaintain && !autoInject;
+  const autoFix =
+    flags["auto-fix"] === true
+      ? true
+      : !deployOnly && flags["no-auto-fix"] !== true && !implicitDeployOnly;
   const logFile = typeof flags["log-file"] === "string" ? flags["log-file"] : undefined;
 
   // Local stage deploy (default on for FRONTEND). Legacy --no-auto-promote-stage still disables it.
@@ -127,6 +135,7 @@ export async function cmdWatch(argv: string[]): Promise<void> {
     agent,
     autoMaintain,
     autoRebase,
+    autoFix,
     autoDeployStage: effectiveAutoDeploy,
     deployCooldownSec,
     stageDeployCmd,
