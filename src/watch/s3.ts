@@ -21,7 +21,7 @@ import path from "node:path";
 import { S3Client } from "bun";
 import { deployAwsEnv, getDeployAwsProfile } from "./runtime";
 
-export const S3_OP_TIMEOUT_MS = 15_000;
+export const S3_OP_TIMEOUT_MS = 25_000;
 
 export type StaticAwsCreds = {
   accessKeyId: string;

@@ -54,6 +54,7 @@ import {
 import {
   type DeployTarget,
   FORBIDDEN_CMD_CHARS,
+  HEARTBEAT_ATTEMPT_TIMEOUT_MS,
   linkVenv,
   loadRepoDeployConfig,
   startClaimHeartbeat,
@@ -847,8 +848,9 @@ export async function runTargetDeploy(
         );
       },
       {
-        heartbeat: (b, cl) => heartbeatDeployClaim(b, cl, keyPrefix),
+        heartbeat: (b, cl) => heartbeatDeployClaim(b, cl, keyPrefix, HEARTBEAT_ATTEMPT_TIMEOUT_MS),
         intervalMs: CLAIM_HEARTBEAT_MS,
+        timeoutMs: HEARTBEAT_ATTEMPT_TIMEOUT_MS,
         onProgress: note,
       },
     );

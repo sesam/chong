@@ -41,14 +41,14 @@ export const CLAIM_PROPAGATION_MS = 5_000;
 
 /**
  * Claims not rewritten for this long are treated as abandoned (the holder crashed, lost
- * its network or went to sleep). The heartbeat gives up after 3 failed beats (~45s), so 2
- * minutes leaves room for a slow S3 round-trip without letting a dead claim wedge the
- * bucket. It was 20 minutes while claims also covered the build.
+ * its network or went to sleep). The heartbeat gives up after 5 failed beats (~2.5m at 30s
+ * intervals), so 4 minutes leaves comfortable margin for slow S3 round-trips under heavy
+ * build/upload load without letting a dead claim wedge the bucket.
  */
-export const CLAIM_STALE_MS = 2 * 60 * 1_000;
+export const CLAIM_STALE_MS = 4 * 60 * 1_000;
 
 /** How often the holder rewrites the claim while an upload is in flight. */
-export const CLAIM_HEARTBEAT_MS = 15_000;
+export const CLAIM_HEARTBEAT_MS = 30_000;
 
 export type DeployClaim = {
   v: 1;

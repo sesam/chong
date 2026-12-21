@@ -551,6 +551,19 @@ describe("startClaimHeartbeat — serializes overlapping ticks", () => {
     expect(calls).toBeGreaterThan(1);
     expect(lostCalls).toBe(0);
   });
+
+  test("heartbeat constants keep per-attempt timeout below interval and failure window below stale TTL", async () => {
+    const { CLAIM_HEARTBEAT_MS, CLAIM_STALE_MS } = await import("./deploy-claim");
+    const { HEARTBEAT_ATTEMPT_TIMEOUT_MS, HEARTBEAT_FAILURE_LIMIT } = await import(
+      "./stage-deploy"
+    );
+    const { S3_OP_TIMEOUT_MS } = await import("./s3");
+    expect(HEARTBEAT_ATTEMPT_TIMEOUT_MS).toBeGreaterThanOrEqual(25_000);
+    expect(HEARTBEAT_ATTEMPT_TIMEOUT_MS).toBeLessThan(CLAIM_HEARTBEAT_MS);
+    expect(S3_OP_TIMEOUT_MS).toBeGreaterThanOrEqual(HEARTBEAT_ATTEMPT_TIMEOUT_MS);
+    expect(HEARTBEAT_FAILURE_LIMIT).toBeGreaterThanOrEqual(5);
+    expect(HEARTBEAT_FAILURE_LIMIT * CLAIM_HEARTBEAT_MS).toBeLessThan(CLAIM_STALE_MS);
+  });
 });
 
 describe("shortDeployStep / formatDeployStepSuffix", () => {

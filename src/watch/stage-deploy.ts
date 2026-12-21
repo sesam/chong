@@ -1289,15 +1289,15 @@ export async function runDeployCommand(
  * next tick is due) and {@link CLAIM_STALE_MS} (so a hang here is nowhere near enough to
  * make another watch consider the claim stale on its own).
  */
-const HEARTBEAT_ATTEMPT_TIMEOUT_MS = 10_000;
+export const HEARTBEAT_ATTEMPT_TIMEOUT_MS = 25_000;
 
 /**
  * Consecutive heartbeat failures (thrown errors or timeouts) before treating the claim as
- * lost. A single flaky round-trip — a transient network blip — must not abort a running
- * upload; a run of them means this watch genuinely cannot maintain the claim, and believing
- * it still holds one it cannot refresh is worse than giving it up.
+ * lost. Transient slowdowns under heavy build/upload CPU/IO load must not abort a live
+ * deploy; 5 consecutive failures (~2.5 min) means this watch genuinely cannot maintain
+ * the claim, and believing it still holds one it cannot refresh is worse than giving it up.
  */
-const HEARTBEAT_FAILURE_LIMIT = 3;
+export const HEARTBEAT_FAILURE_LIMIT = 5;
 
 /**
  * Race `promise` against `ms`, rejecting on timeout. `Promise.race` attaches a reaction to
