@@ -14,6 +14,7 @@
  * `reset --hard` / `dist/` write stomping the other. Maintain/inject keep using
  * main-shadow on `checkQueue`.
  */
+import { createHmac } from "node:crypto";
 import {
   appendFileSync,
   existsSync,
@@ -26,7 +27,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import path from "node:path";
 import { c } from "../util";
 import { type ShadowRole, ensureShadow, runLintFix, tryAgentLintFix } from "./checks";
@@ -673,49 +674,180 @@ export function resolveStageDeployCmd(repoPath: string, configured: string): str
  * `repoPath` variable used elsewhere in this file: it names the repo that owns
  * this code, not the repo being deployed.
  */
-const DISCORD_NOTIFY_REPO_PATH = "https://github.com/sesam/chong";
+export const DISCORD_NOTIFY_REPO_PATH = "https://github.com/sesam/chong";
 
-/**
- * Service token for the notify relay: `DISCORD_NOTIFY_TOKEN`, else `~/.chong/notify-token`.
- *
- * The file fallback is the one that matters. `chong watch` is a long-running daemon, so it
- * inherits the environment of whichever shell happened to start it — export the var today
- * and the watch you started yesterday still posts unauthenticated, which is exactly how
- * this was first noticed. A machine-local file survives restarts and needs no shell setup.
- * Outside any repo on purpose: the credential identifies chong itself, not the repo being
- * watched, and `<repo>/.chong/config.json` is a committed file.
- */
-function discordNotifyToken(): string {
-  const fromEnv = String(process.env.DISCORD_NOTIFY_TOKEN || "").trim();
-  if (fromEnv) return fromEnv;
+function chongNotifyTokenPath(homeDir = homedir()): string {
+  return path.join(homeDir, ".chong", "notify-token");
+}
+
+function writeChongNotifyToken(token: string, homeDir = homedir()): boolean {
+  const value = token.trim();
+  if (!value) return false;
+  const file = chongNotifyTokenPath(homeDir);
   try {
-    return readFileSync(path.join(homedir(), ".chong", "notify-token"), "utf8").trim();
+    mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    writeFileSync(file, `${value}\n`, { mode: 0o600 });
+    return true;
   } catch {
-    return "";
+    return false;
   }
 }
 
-export async function notifyDiscordStage(message: string): Promise<boolean> {
-  const token = discordNotifyToken();
-  // Strictly additive: with no token configured we send byte-for-byte the body
-  // we always sent. Never `token: ""` — an empty credential is a failed auth,
-  // not an absent one, and unauthenticated posts still deliver (they just page
-  // the relay owner, which is the noise this is meant to stop).
-  const payload = JSON.stringify(
-    token
-      ? {
-          webhookUrl: DISCORD_CHANNEL,
-          message,
-          repoPath: DISCORD_NOTIFY_REPO_PATH,
-          token,
+function parseEnvLineValue(output: string, key: string): string {
+  for (const line of output.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const k = trimmed.slice(0, eq).replace(/^export\s+/, "").trim();
+    if (k !== key) continue;
+    let v = trimmed.slice(eq + 1).trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+      v = v.slice(1, -1);
+    }
+    if (v) return v.trim();
+  }
+  return "";
+}
+
+async function fetchNotifyTokenFromAkk(): Promise<string> {
+  const attempts: string[][] = [
+    ["akk", "env", "--show", "chong"],
+    ["akk", "--profile", "42b", "env", "--show", "chong"],
+  ];
+  for (const cmd of attempts) {
+    try {
+      const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "ignore" });
+      const timer = setTimeout(() => {
+        try {
+          proc.kill();
+        } catch {
+          /* ignore */
         }
-      : { webhookUrl: DISCORD_CHANNEL, message },
-  );
+      }, 6_000);
+      const out = await new Response(proc.stdout).text();
+      const code = await proc.exited;
+      clearTimeout(timer);
+      if (code === 0) {
+        const tok = parseEnvLineValue(out, "DISCORD_NOTIFY_TOKEN");
+        if (tok) return tok;
+      }
+    } catch {
+      /* akk unavailable or not enrolled */
+    }
+  }
+  return "";
+}
+
+async function mintNotifyTokenFromSeed(
+  seed: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<string> {
+  const cleanSeed = seed.trim();
+  if (!cleanSeed) return "";
+  const mintProof = createHmac("sha256", cleanSeed).update(DISCORD_NOTIFY_REPO_PATH).digest("hex");
+  const body = JSON.stringify({ repoPath: DISCORD_NOTIFY_REPO_PATH, mintProof });
   for (const endpoint of DISCORD_ENDPOINTS) {
     try {
-      const res = await fetch(endpoint, {
+      const res = await fetchImpl(`${endpoint}/mint`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "User-Agent": `chong (Bun/${Bun.version})` },
+        body,
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) continue;
+      const data = (await res.json()) as { token?: unknown };
+      const tok = typeof data?.token === "string" ? data.token.trim() : "";
+      if (tok) return tok;
+    } catch {
+      /* try next endpoint */
+    }
+  }
+  return "";
+}
+
+export interface ResolveNotifyTokenOptions {
+  env?: Record<string, string | undefined>;
+  homeDir?: string;
+  fetchFromAkk?: () => Promise<string>;
+  fetchImpl?: typeof fetch;
+}
+
+/**
+ * Resolve chong's service token for the notify-discord relay, auto-provisioning and caching
+ * it at `~/.chong/notify-token` (`0600`) whenever possible:
+ *   1. `DISCORD_NOTIFY_TOKEN` env var
+ *   2. `~/.chong/notify-token`
+ *   3. `akk env --show chong` (`ENV_CHONG` bundle on akk.42b.eu) → cached to `~/.chong/notify-token`
+ *   4. `DISCORD_MINT_SEED` env var → `POST /mint` for `https://github.com/sesam/chong` → cached
+ */
+export async function resolveDiscordNotifyToken(
+  opts: ResolveNotifyTokenOptions = {},
+): Promise<string> {
+  const env = opts.env ?? process.env;
+  const homeDir = opts.homeDir ?? homedir();
+
+  const fromEnv = String(env.DISCORD_NOTIFY_TOKEN || "").trim();
+  if (fromEnv) return fromEnv;
+
+  try {
+    const fromFile = readFileSync(chongNotifyTokenPath(homeDir), "utf8").trim();
+    if (fromFile) return fromFile;
+  } catch {
+    /* file absent — try auto-provisioning below */
+  }
+
+  const fromAkk = await (opts.fetchFromAkk ?? fetchNotifyTokenFromAkk)();
+  if (fromAkk) {
+    writeChongNotifyToken(fromAkk, homeDir);
+    return fromAkk;
+  }
+
+  const seed = String(env.DISCORD_MINT_SEED || "").trim();
+  if (seed) {
+    const minted = await mintNotifyTokenFromSeed(seed, opts.fetchImpl ?? fetch);
+    if (minted) {
+      writeChongNotifyToken(minted, homeDir);
+      return minted;
+    }
+  }
+
+  return "";
+}
+
+let warnedMissingNotifyToken = false;
+
+export async function notifyDiscordStage(
+  message: string,
+  opts: ResolveNotifyTokenOptions = {},
+): Promise<boolean> {
+  const token = await resolveDiscordNotifyToken(opts);
+  const source = `chong/stage-deploy@${hostname()}`;
+  if (!token && !warnedMissingNotifyToken) {
+    warnedMissingNotifyToken = true;
+    console.error(
+      `[chong] warning: DISCORD_NOTIFY_TOKEN not found (env, ~/.chong/notify-token, or akk env chong) — posting unauthenticated as ${source}`,
+    );
+  }
+  // Always send `repoPath` + `source` (and a chong User-Agent) so even an unauthenticated post
+  // on a brand-new machine identifies the exact sender and host in notify-discord's watchtower DM.
+  // Never send `token: ""` — omit `token` when absent so delivery still succeeds.
+  const payload = JSON.stringify({
+    webhookUrl: DISCORD_CHANNEL,
+    message,
+    repoPath: DISCORD_NOTIFY_REPO_PATH,
+    source,
+    ...(token ? { token } : {}),
+  });
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  for (const endpoint of DISCORD_ENDPOINTS) {
+    try {
+      const res = await fetchImpl(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "User-Agent": `chong (Bun/${Bun.version})`,
+        },
         body: payload,
         signal: AbortSignal.timeout(10_000),
       });
