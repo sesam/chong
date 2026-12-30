@@ -152,8 +152,13 @@ export async function runLint(
   ];
   if (fix) args.splice(1, 0, "--fix");
 
+  // Prefer the repo's own bin: `pnpm exec`/`npx` add ~150-250 ms per call, and in an npm
+  // repo pnpm 12 writes a stray pnpm-lock.yaml into the tree.
+  const localBin = path.join(cwd, "node_modules", ".bin", "oxlint");
   let run: Run;
-  if (Bun.which("pnpm")) {
+  if (existsSync(localBin)) {
+    run = await sh([localBin, ...args.slice(1)], cwd);
+  } else if (Bun.which("pnpm")) {
     run = await sh(["pnpm", "exec", ...args], cwd);
   } else if (Bun.which("npx")) {
     run = await sh(["npx", ...args], cwd);

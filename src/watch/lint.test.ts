@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -8,6 +8,7 @@ import {
   isAgentableLintRule,
   lintableChangedFiles,
   parseOxlintErrors,
+  runLint,
 } from "./lint";
 
 const diag = (code: string, severity = "error", filename = "src/a.js") => ({
@@ -120,5 +121,22 @@ describe("formatLintSummary", () => {
     ]);
     expect(s).toContain("a.js:1:2");
     expect(s).toContain("no-undef");
+  });
+});
+
+describe("runLint", () => {
+  test("runs the repo's node_modules/.bin/oxlint directly (no pnpm exec / npx)", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "chong-runlint-"));
+    mkdirSync(path.join(dir, "node_modules", ".bin"), { recursive: true });
+    const bin = path.join(dir, "node_modules", ".bin", "oxlint");
+    writeFileSync(
+      bin,
+      `#!/bin/sh\necho "$@" > args.txt\necho '{"diagnostics":[],"number_of_files":1}'\n`,
+    );
+    chmodSync(bin, 0o755);
+    const r = await runLint(dir, ["src/a.js"]);
+    expect(r.ok).toBe(true);
+    expect(await Bun.file(path.join(dir, "args.txt")).text()).toContain("--format json src/a.js");
+    expect(existsSync(path.join(dir, "pnpm-lock.yaml"))).toBe(false);
   });
 });
