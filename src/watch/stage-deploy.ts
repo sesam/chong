@@ -45,6 +45,7 @@ import {
 import { appendDeployHistory, deployHistoryPath } from "./deploy-history";
 import { ensureShadowDepsSynced } from "./deps-sync";
 import { formatLintSummary, isAgentableLintFailure, lintableChangedFiles, runLint } from "./lint";
+import { repoUsesOxlint, runRepoChecksLintGate } from "./repo-lint-gate";
 import { GIT_TIMEOUT_MS, repo } from "./repo";
 import type { RepoCheck } from "./repo-config";
 import {
@@ -1632,6 +1633,15 @@ async function lintGate(
 
   const files = await lintableChangedFiles(git, shadowPath, baseSha, tip);
   if (files.length === 0) return null;
+
+  // Repos that don't lint with oxlint (ESLint-only, e.g. Builder-backoffice) are gated by
+  // their own `.chong/config.json` commit checks instead of a `pnpm exec oxlint` that can
+  // only fail with "command not found".
+  if (!repoUsesOxlint(shadowPath)) {
+    const gate = await runRepoChecksLintGate(shadowPath, files);
+    if (gate.ok) return null;
+    return { action: "blocked", message: `lint blocks stage deploy: ${gate.message}`, sha: tip };
+  }
 
   let run = await runLint(shadowPath, files);
   if (run.ok) return null;
